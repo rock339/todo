@@ -1,0 +1,20 @@
+# 依赖与构建产物
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 本地数据库（含 WAL 文件）
+*.db
+*.db-shm
+*.db-wal
+
+# 日志与临时文件
+*.log
+logs/
+*.tmp
+*.temp
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
