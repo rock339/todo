@@ -10,6 +10,7 @@
     "lint": "eslint .",
     "typecheck": "tsc -b",
     "test": "vitest run",
+    "test:web": "vitest run",
     "test:server": "cd server && go test ./...",
     "serve": "cd server && go run .",
     "build:binary": "bash scripts/build.sh",

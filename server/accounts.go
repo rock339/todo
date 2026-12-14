@@ -414,7 +414,8 @@ func (s *Store) DeleteSession(token string) error {
 }
 
 // CreateResetRequest files a ticket for an administrator. Unknown emails are ignored
-// so the endpoint cannot be used to enumerate accounts.
+// so the endpoint cannot be used to enumerate accounts. A pending ticket is reused
+// instead of piling up duplicates for the same account.
 func (s *Store) CreateResetRequest(email string) (bool, error) {
 	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
@@ -429,6 +430,15 @@ func (s *Store) CreateResetRequest(email string) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	var pending int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM password_resets WHERE user_id = ? AND status = 'pending'`, userID,
+	).Scan(&pending); err != nil {
+		return false, err
+	}
+	if pending > 0 {
+		return false, nil
 	}
 	id, err := randomHex(12)
 	if err != nil {

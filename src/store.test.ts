@@ -115,7 +115,8 @@ describe('todoReducer v4 sync metadata', () => {
     expect(active).toMatchObject({
       completed: false,
       dueDate: '2026-02-28',
-      recurrence: { kind: 'monthly' },
+      // 锚点日被固化下来，下一次按 31 号推进而不是从 28 号开始漂移。
+      recurrence: { kind: 'monthly', anchorDay: 31 },
       updatedAt: 2000,
     });
     expect(completed).toMatchObject({
@@ -126,6 +127,18 @@ describe('todoReducer v4 sync metadata', () => {
     });
     expect(Object.keys(next.pending)).toHaveLength(2);
     expect(next.changeSeq).toBe(1);
+
+    // 第二次完成：2/28 -> 3/31，不再退化成 3/28。
+    const second = todoReducer(next, {
+      type: 'task/toggle',
+      id: 't1',
+      completedAt: 3000,
+      instanceId: 't3',
+    });
+    expect(second.tasks.find((item) => item.id === 't1')).toMatchObject({
+      dueDate: '2026-03-31',
+      recurrence: { kind: 'monthly', anchorDay: 31 },
+    });
   });
 
   it('applies remote changes and protects pending local edits', () => {

@@ -178,6 +178,7 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
   const {
     state,
     storageError,
+    recoveredFromCorruption,
     addList,
     renameList,
     deleteList,
@@ -539,6 +540,13 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
         {storageError && (
           <div className="storage-alert" role="alert">
             无法写入浏览器本地存储，刷新后数据可能丢失。
+          </div>
+        )}
+
+        {recoveredFromCorruption && (
+          <div className="storage-alert" role="alert">
+            本地数据无法解析，已保留原始副本后再以空白数据启动；可在同步面板导出当前数据，或从浏览器存储的
+            corrupt 备份中恢复。
           </div>
         )}
 

@@ -35,7 +35,15 @@ class TodoRepository(context: Context) {
     private val _state = MutableStateFlow(store.load())
     val state: StateFlow<AppState> = _state.asStateFlow()
 
-    private val _sync = MutableStateFlow(SyncUiState(lastSyncAt = _state.value.lastSyncAt))
+    private val _sync = MutableStateFlow(
+        SyncUiState(
+            lastSyncAt = _state.value.lastSyncAt,
+            // 本地存档损坏时给出可操作提示，而不是静默从空白数据继续。
+            error = store.lastCorruptionBackup?.let {
+                "本地数据损坏，已备份为 $it，当前以空白数据启动"
+            },
+        ),
+    )
     val sync: StateFlow<SyncUiState> = _sync.asStateFlow()
 
     val online: StateFlow<Boolean> = network.online
@@ -139,13 +147,16 @@ class TodoRepository(context: Context) {
         }
 
         val baseDue = task.dueDate ?: todayKey()
-        val nextDue = RecurrenceRules.nextOccurrenceDate(baseDue, rule)
+        // 固化锚点日：1/31 完成后应回到 3/31，而不是从 2/28 一路漂移。
+        val anchoredRule = RecurrenceRules.withAnchor(rule, baseDue) ?: rule
+        val nextDue = RecurrenceRules.nextOccurrenceDate(baseDue, anchoredRule)
         val nextReminder = task.reminderAt?.let { shiftReminderToDate(it, nextDue) }
         val next = task.copy(
             completed = false,
             completedAt = null,
             dueDate = nextDue,
             reminderAt = nextReminder,
+            recurrence = anchoredRule,
             updatedAt = touchAt(task.updatedAt, now),
         )
         val instance = task.copy(

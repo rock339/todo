@@ -6,7 +6,6 @@ import (
 	"flag"
 	"io/fs"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +23,8 @@ type apiServer struct {
 	sender        EmailSender
 	publicBaseURL string
 	limiter       *loginRateLimiter
+	forgotLimiter *loginRateLimiter
+	proxy         proxyResolver
 }
 
 // newHandler wires the API routes with defaults suitable for `go run` and tests.
@@ -41,6 +42,8 @@ func newHandlerWith(store *Store, webDir string, sender EmailSender, publicBaseU
 		sender:        sender,
 		publicBaseURL: strings.TrimRight(publicBaseURL, "/"),
 		limiter:       newLoginRateLimiter(20, 5*time.Minute),
+		forgotLimiter: newLoginRateLimiter(10, 15*time.Minute),
+		proxy:         proxyResolverFromEnv(),
 	}
 	mux := http.NewServeMux()
 
@@ -170,6 +173,9 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 // errorCodeFor maps legacy error strings to stable codes without changing messages.
 func errorCodeFor(status int, message string) string {
+	if strings.HasPrefix(message, ErrFieldTooLong.Error()) {
+		return "FIELD_TOO_LONG"
+	}
 	switch message {
 	case ErrUnauthorized.Error():
 		return "UNAUTHORIZED"
@@ -197,6 +203,8 @@ func errorCodeFor(status int, message string) string {
 		return "INVALID_PASSWORD"
 	case ErrEmailNotVerified.Error():
 		return "EMAIL_NOT_VERIFIED"
+	case ErrSyncResponseTooLarge.Error():
+		return "SYNC_RESPONSE_TOO_LARGE"
 	case ErrAlreadyVerified.Error():
 		return "ALREADY_VERIFIED"
 	case "账号已锁定，请稍后重试":
@@ -236,20 +244,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
-			return first
-		}
-	}
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+// clientIP 见 clientip.go：默认只认 TCP 对端地址，配置 TRUSTED_PROXIES 后才解析转发头。
+func (a *apiServer) clientIP(r *http.Request) string {
+	return a.proxy.clientIP(r)
 }
 
 func bearerToken(r *http.Request) string {
@@ -382,7 +379,7 @@ func (a *apiServer) handleSetupInit(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	user, token, err := a.store.SetupAdmin(req.Email, req.Password, req.SiteName, r.UserAgent(), clientIP(r))
+	user, token, err := a.store.SetupAdmin(req.Email, req.Password, req.SiteName, r.UserAgent(), a.clientIP(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAlreadyInitialized):
@@ -397,7 +394,7 @@ func (a *apiServer) handleSetupInit(w http.ResponseWriter, r *http.Request) {
 	}
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "setup.completed",
-		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+		TargetID: user.ID, TargetEmail: user.Email, IP: a.clientIP(r),
 	})
 	writeJSON(w, http.StatusCreated, authResponse{
 		Token: token, Email: user.Email, Role: user.Role, User: user,
@@ -446,7 +443,7 @@ func (a *apiServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.register",
-		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+		TargetID: user.ID, TargetEmail: user.Email, IP: a.clientIP(r),
 	})
 	a.sendVerification(user)
 	writeJSON(w, http.StatusOK, authResponse{
@@ -459,7 +456,7 @@ func (a *apiServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ip := clientIP(r)
+	ip := a.clientIP(r)
 	if allowed, retryAfter := a.limiter.allow(ip); !allowed {
 		seconds := int(retryAfter.Seconds())
 		if seconds < 1 {
@@ -534,7 +531,7 @@ func (a *apiServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.store.Audit(AuditEntry{
-		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.logout", IP: clientIP(r),
+		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.logout", IP: a.clientIP(r),
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -584,7 +581,7 @@ func (a *apiServer) handleChangePassword(w http.ResponseWriter, r *http.Request)
 	revoked, _ := a.store.RevokeOtherSessions(user.ID, token)
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.password_changed",
-		Detail: "revoked " + strconv.FormatInt(revoked, 10) + " other sessions", IP: clientIP(r),
+		Detail: "revoked " + strconv.FormatInt(revoked, 10) + " other sessions", IP: a.clientIP(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"revokedSessions": revoked})
 }
@@ -601,6 +598,17 @@ func (a *apiServer) handleForgot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip := a.clientIP(r)
+	if allowed, retryAfter := a.forgotLimiter.allow(ip); !allowed {
+		seconds := int(retryAfter.Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeError(w, http.StatusTooManyRequests, "找回密码请求过于频繁，请稍后再试")
+		return
+	}
+	a.forgotLimiter.fail(ip)
 	var req forgotRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -614,7 +622,7 @@ func (a *apiServer) handleForgot(w http.ResponseWriter, r *http.Request) {
 	if created {
 		a.store.Audit(AuditEntry{
 			ActorEmail: normalizeEmail(req.Email), Action: "auth.forgot_requested",
-			TargetEmail: normalizeEmail(req.Email), IP: clientIP(r),
+			TargetEmail: normalizeEmail(req.Email), IP: a.clientIP(r),
 		})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
@@ -645,7 +653,7 @@ func (a *apiServer) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	}
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.email_verified",
-		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+		TargetID: user.ID, TargetEmail: user.Email, IP: a.clientIP(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
@@ -709,7 +717,7 @@ func (a *apiServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		a.store.Audit(AuditEntry{
 			ActorID: user.ID, ActorEmail: user.Email, Action: "sessions.revoke_others",
-			Detail: "revoked " + strconv.FormatInt(revoked, 10), IP: clientIP(r),
+			Detail: "revoked " + strconv.FormatInt(revoked, 10), IP: a.clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
 	default:
@@ -742,7 +750,7 @@ func (a *apiServer) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	}
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "sessions.revoke",
-		TargetID: sessionID, IP: clientIP(r),
+		TargetID: sessionID, IP: a.clientIP(r),
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -817,7 +825,7 @@ func (a *apiServer) handleAdminUserByID(w http.ResponseWriter, r *http.Request) 
 		}
 		a.store.Audit(AuditEntry{
 			ActorID: admin.ID, ActorEmail: admin.Email, Action: "admin.password_reset",
-			TargetID: userID, IP: clientIP(r),
+			TargetID: userID, IP: a.clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
@@ -847,7 +855,7 @@ func (a *apiServer) handleAdminUserByID(w http.ResponseWriter, r *http.Request) 
 			a.store.Audit(AuditEntry{
 				ActorID: admin.ID, ActorEmail: admin.Email, Action: "admin.user_updated",
 				TargetID: user.ID, TargetEmail: user.Email,
-				Detail: auditDetail(patch), IP: clientIP(r),
+				Detail: auditDetail(patch), IP: a.clientIP(r),
 			})
 			writeJSON(w, http.StatusOK, map[string]any{"user": user})
 		case http.MethodDelete:
@@ -865,7 +873,7 @@ func (a *apiServer) handleAdminUserByID(w http.ResponseWriter, r *http.Request) 
 			}
 			a.store.Audit(AuditEntry{
 				ActorID: admin.ID, ActorEmail: admin.Email, Action: "admin.user_deleted",
-				TargetID: userID, IP: clientIP(r),
+				TargetID: userID, IP: a.clientIP(r),
 			})
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -919,7 +927,7 @@ func (a *apiServer) handleAdminSettings(w http.ResponseWriter, r *http.Request) 
 			Detail: "siteName=" + settings.SiteName +
 				", allowRegistration=" + boolString(settings.AllowRegistration) +
 				", sessionDays=" + strconv.Itoa(settings.SessionDays),
-			IP: clientIP(r),
+			IP: a.clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
 	default:
@@ -1012,7 +1020,7 @@ func (a *apiServer) handleAdminResetRequestByID(w http.ResponseWriter, r *http.R
 	}
 	a.store.Audit(AuditEntry{
 		ActorID: admin.ID, ActorEmail: admin.Email, Action: "admin.reset_resolved",
-		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+		TargetID: user.ID, TargetEmail: user.Email, IP: a.clientIP(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
@@ -1065,6 +1073,14 @@ func (a *apiServer) handleSync(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrUnauthorized) {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if errors.Is(err, ErrSyncResponseTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, ErrSyncResponseTooLarge.Error())
+			return
+		}
+		if errors.Is(err, ErrFieldTooLong) {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		log.Printf("sync: %v", err)

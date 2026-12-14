@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useReducer, useState } from 'react';
 import { combineDateTime, isDateKey, toDateKey, toDateTimeParts, todayKey } from './date';
 import {
+  anchorRecurrence,
   nextOccurrenceDate,
   normalizeRecurrence,
   type Recurrence,
@@ -60,6 +61,7 @@ export const LIST_COLORS = [
 ] as const;
 
 const STORAGE_KEY = 'microsoft-todo-web:v4';
+const STORAGE_CORRUPT_PREFIX = `${STORAGE_KEY}:corrupt:`;
 const LEGACY_STORAGE_KEYS = [
   'microsoft-todo-web:v3',
   'microsoft-todo-web:v2',
@@ -144,7 +146,8 @@ function emptyState(): TodoState {
 function normalizeState(raw: string): TodoState {
   const parsed = JSON.parse(raw) as Partial<TodoState> | null;
   if (!parsed || !Array.isArray(parsed.lists) || !Array.isArray(parsed.tasks)) {
-    return createSeed();
+    // 结构不认识：抛出去让调用方备份原始数据，不能直接当"空数据"覆盖掉。
+    throw new Error('unknown state shape');
   }
 
   const lists: TodoList[] = parsed.lists
@@ -253,17 +256,39 @@ function normalizeState(raw: string): TodoState {
   return { lists, tasks, tombstones, pending, changeSeq };
 }
 
-function loadState(): TodoState {
+export type LoadedState = {
+  state: TodoState;
+  /** 本地存档无法解析时为 true：原始内容已备份到 STORAGE_KEY:corrupt:* 。 */
+  recoveredFromCorruption: boolean;
+};
+
+function backupCorruptState(raw: string): boolean {
+  try {
+    window.localStorage.setItem(`${STORAGE_CORRUPT_PREFIX}${Date.now()}`, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadState(): LoadedState {
+  let raw: string | null = null;
   try {
     const current = window.localStorage.getItem(STORAGE_KEY);
-    if (current) return normalizeState(current);
+    if (current) {
+      raw = current;
+      return { state: normalizeState(current), recoveredFromCorruption: false };
+    }
 
     let legacyRaw: string | null = null;
     for (const key of LEGACY_STORAGE_KEYS) {
       legacyRaw = window.localStorage.getItem(key);
       if (legacyRaw) break;
     }
-    if (!legacyRaw) return createSeed();
+    if (!legacyRaw) {
+      return { state: createSeed(), recoveredFromCorruption: false };
+    }
+    raw = legacyRaw;
 
     // v1-v3 用户升级后，把已有数据标记为待同步，登录时自动上传
     const migrated = normalizeState(legacyRaw);
@@ -274,14 +299,21 @@ function loadState(): TodoState {
         pendingKey(tombstone.entity, tombstone.id),
       ),
     ];
-    if (keys.length === 0) return migrated;
+    if (keys.length === 0) {
+      return { state: migrated, recoveredFromCorruption: false };
+    }
     return {
-      ...migrated,
-      pending: Object.fromEntries(keys.map((key) => [key, 1])),
-      changeSeq: 1,
+      state: {
+        ...migrated,
+        pending: Object.fromEntries(keys.map((key) => [key, 1])),
+        changeSeq: 1,
+      },
+      recoveredFromCorruption: false,
     };
   } catch {
-    return createSeed();
+    // 解析失败：先备份原始字节，再以初始数据启动，绝不让后续写入覆盖掉原文。
+    const backedUp = raw ? backupCorruptState(raw) : false;
+    return { state: createSeed(), recoveredFromCorruption: backedUp };
   }
 }
 
@@ -443,7 +475,9 @@ export function todoReducer(state: TodoState, action: TodoAction): TodoState {
 
       const baseDueDate =
         target.dueDate ?? toDateKey(new Date(action.completedAt));
-      const nextDueDate = nextOccurrenceDate(baseDueDate, target.recurrence);
+      // 把本次的"日"固化为锚点，避免 1/31→2/28→3/28 的月末漂移。
+      const rule = anchorRecurrence(target.recurrence, baseDueDate) ?? target.recurrence;
+      const nextDueDate = nextOccurrenceDate(baseDueDate, rule);
       const reminderTime =
         target.reminderAt !== null ? toDateTimeParts(target.reminderAt).time : null;
       const nextReminderAt = reminderTime
@@ -474,6 +508,7 @@ export function todoReducer(state: TodoState, action: TodoAction): TodoState {
                   completedAt: null,
                   dueDate: nextDueDate,
                   reminderAt: nextReminderAt,
+                  recurrence: rule,
                   updatedAt,
                 }
               : task,
@@ -758,8 +793,10 @@ export function nextListColor(listCount: number): string {
 }
 
 export function useTodoStore() {
-  const [state, dispatch] = useReducer(todoReducer, undefined, loadState);
+  const [loaded] = useState<LoadedState>(loadState);
+  const [state, dispatch] = useReducer(todoReducer, loaded.state);
   const [storageError, setStorageError] = useState(false);
+  const recoveredFromCorruption = loaded.recoveredFromCorruption;
 
   useEffect(() => {
     try {
@@ -867,5 +904,5 @@ export function useTodoStore() {
     [state.lists.length],
   );
 
-  return { state, storageError, ...actions };
+  return { state, storageError, recoveredFromCorruption, ...actions };
 }

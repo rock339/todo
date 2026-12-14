@@ -69,7 +69,12 @@ final class AppStore: ObservableObject {
         self.persistence = persistence
         let loaded = persistence.load()
         self.state = loaded
-        self.syncState = SyncUIState(lastSyncAt: loaded.lastSyncAt)
+        var initialSync = SyncUIState(lastSyncAt: loaded.lastSyncAt)
+        if let backup = persistence.lastCorruptionBackup {
+            // 本地存档损坏时给出可操作提示，而不是静默从空白数据继续。
+            initialSync.error = "本地数据损坏，已备份为 \(backup)，当前以空白数据启动"
+        }
+        self.syncState = initialSync
     }
 
     var syncPhase: SyncPhase {
@@ -346,11 +351,14 @@ final class AppStore: ObservableObject {
         }
 
         let baseDue = task.dueDate ?? DateKeys.todayKey()
-        let nextDue = RecurrenceRules.nextOccurrenceDate(baseDue, rule: rule)
+        // 固化锚点日：1/31 完成后应回到 3/31，而不是从 2/28 一路漂移。
+        let anchored = RecurrenceRules.withAnchor(rule, dueDate: baseDue)
+        let nextDue = RecurrenceRules.nextOccurrenceDate(baseDue, rule: anchored)
         var next = task
         next.completed = false
         next.completedAt = nil
         next.dueDate = nextDue
+        next.recurrence = anchored
         next.updatedAt = touchAt(task.updatedAt, timestamp)
         if let reminder = task.reminderAt {
             next.reminderAt = DateKeys.shift(reminder, to: nextDue)

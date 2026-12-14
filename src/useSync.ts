@@ -27,6 +27,9 @@ export type SyncStatus =
   | 'pending'
   | 'synced';
 
+/** 单次 syncNow 最多翻多少页增量，防止服务端异常时无限循环。 */
+const MAX_SYNC_PAGES = 20;
+
 type SyncStoreActions = {
   applySyncSuccess: (
     lists: TodoList[],
@@ -85,8 +88,8 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   }, []);
 
   const syncNow = useCallback(async () => {
-    const current = sessionRef.current;
-    if (!current || typeof navigator === 'undefined' || !navigator.onLine) return;
+    const start = sessionRef.current;
+    if (!start || typeof navigator === 'undefined' || !navigator.onLine) return;
     if (inFlight.current) return;
 
     inFlight.current = true;
@@ -94,26 +97,32 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
     setError(null);
 
     try {
-      const { changes, snapshot } = collectChanges(stateRef.current);
-      const result = await requestSync(current, changes);
-      if (sessionRef.current?.token !== current.token) return;
+      // 服务端对单次增量有上限，hasMore 为真时继续拉下一页，避免只同步了一半。
+      let cursor = start.cursor;
+      for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+        const { changes, snapshot } = collectChanges(stateRef.current);
+        const result = await requestSync({ ...start, cursor }, changes);
+        if (sessionRef.current?.token !== start.token) return;
 
-      actionsRef.current.applySyncSuccess(
-        result.lists,
-        result.tasks,
-        result.tombstones,
-        snapshot,
-      );
-      const next: SyncSession = {
-        ...current,
-        cursor: result.cursor,
-        lastSyncAt: Date.now(),
-      };
-      saveSyncSession(next);
-      sessionRef.current = next;
-      setSession(next);
+        actionsRef.current.applySyncSuccess(
+          result.lists,
+          result.tasks,
+          result.tombstones,
+          snapshot,
+        );
+        cursor = result.cursor;
+        const next: SyncSession = {
+          ...start,
+          cursor,
+          lastSyncAt: Date.now(),
+        };
+        saveSyncSession(next);
+        sessionRef.current = next;
+        setSession(next);
+        if (!result.hasMore) break;
+      }
     } catch (err) {
-      if (sessionRef.current?.token !== current.token) return;
+      if (sessionRef.current?.token !== start.token) return;
       if (err instanceof SyncError && err.status === 401) {
         clearSyncSession();
         sessionRef.current = null;

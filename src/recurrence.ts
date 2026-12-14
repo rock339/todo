@@ -3,8 +3,8 @@ import { addDays, parseDateKey, toDateKey } from './date';
 export type RecurrenceUnit = 'day' | 'week' | 'month' | 'year';
 
 export type Recurrence =
-  | { kind: 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly' }
-  | { kind: 'custom'; interval: number; unit: RecurrenceUnit };
+  | { kind: 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly'; anchorDay?: number }
+  | { kind: 'custom'; interval: number; unit: RecurrenceUnit; anchorDay?: number };
 
 export const RECURRENCE_OPTIONS = [
   { value: 'none', label: '不重复' },
@@ -30,9 +30,23 @@ const UNIT_LABELS: Record<RecurrenceUnit, string> = {
   year: '年',
 };
 
+function normalizeAnchorDay(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const day = Math.floor(value);
+  if (day < 1 || day > 31) return undefined;
+  return day;
+}
+
+/** 只有按月/按年推进的规则才需要锚点日。 */
+function usesMonthAnchor(rule: Recurrence): boolean {
+  if (rule.kind === 'monthly' || rule.kind === 'yearly') return true;
+  return rule.kind === 'custom' && (rule.unit === 'month' || rule.unit === 'year');
+}
+
 export function normalizeRecurrence(value: unknown): Recurrence | null {
   if (!value || typeof value !== 'object') return null;
   const kind = (value as { kind?: unknown }).kind;
+  const anchorDay = normalizeAnchorDay((value as { anchorDay?: unknown }).anchorDay);
   if (
     kind === 'daily' ||
     kind === 'weekdays' ||
@@ -40,7 +54,7 @@ export function normalizeRecurrence(value: unknown): Recurrence | null {
     kind === 'monthly' ||
     kind === 'yearly'
   ) {
-    return { kind };
+    return anchorDay === undefined ? { kind } : { kind, anchorDay };
   }
   if (kind === 'custom') {
     const raw = value as { interval?: unknown; unit?: unknown };
@@ -48,13 +62,26 @@ export function normalizeRecurrence(value: unknown): Recurrence | null {
     const unit = raw.unit;
     const validUnit = unit === 'day' || unit === 'week' || unit === 'month' || unit === 'year';
     if (!validUnit || !Number.isFinite(interval)) return null;
-    return {
+    const rule: Recurrence = {
       kind: 'custom',
       interval: Math.min(999, Math.max(1, Math.floor(interval))),
       unit,
     };
+    return anchorDay === undefined ? rule : { ...rule, anchorDay };
   }
   return null;
+}
+
+/**
+ * 把当前截止日的"日"记为锚点日。
+ * 没有锚点时，1 月 31 日的每月任务会依次变成 2/28、3/28……永久漂移；
+ * 有了锚点，下一次总是按 31 号（月末自动钳制）推进。
+ */
+export function anchorRecurrence(rule: Recurrence | null, dueDate: string): Recurrence | null {
+  if (!rule || !usesMonthAnchor(rule) || rule.anchorDay !== undefined) return rule;
+  const date = parseDateKey(dueDate);
+  if (!date) return rule;
+  return { ...rule, anchorDay: date.getDate() };
 }
 
 export function recurrenceLabel(rule: Recurrence): string {
@@ -75,16 +102,15 @@ export function recurrenceLabel(rule: Recurrence): string {
   }
 }
 
-function addMonthsClamped(key: string, months: number): string {
+function addMonthsClamped(key: string, months: number, anchorDay?: number): string {
   const date = parseDateKey(key);
   if (!date) return key;
   const targetIndex = date.getMonth() + months;
   const targetYear = date.getFullYear() + Math.floor(targetIndex / 12);
   const targetMonth = ((targetIndex % 12) + 12) % 12;
   const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
-  return toDateKey(
-    new Date(targetYear, targetMonth, Math.min(date.getDate(), lastDay)),
-  );
+  const day = Math.min(anchorDay ?? date.getDate(), lastDay);
+  return toDateKey(new Date(targetYear, targetMonth, day));
 }
 
 export function nextOccurrenceDate(dueDate: string, rule: Recurrence): string {
@@ -105,9 +131,9 @@ export function nextOccurrenceDate(dueDate: string, rule: Recurrence): string {
     case 'weekly':
       return addDays(dueDate, 7);
     case 'monthly':
-      return addMonthsClamped(dueDate, 1);
+      return addMonthsClamped(dueDate, 1, rule.anchorDay);
     case 'yearly':
-      return addMonthsClamped(dueDate, 12);
+      return addMonthsClamped(dueDate, 12, rule.anchorDay);
     case 'custom': {
       const interval = Math.min(999, Math.max(1, Math.floor(rule.interval)));
       switch (rule.unit) {
@@ -116,9 +142,9 @@ export function nextOccurrenceDate(dueDate: string, rule: Recurrence): string {
         case 'week':
           return addDays(dueDate, interval * 7);
         case 'month':
-          return addMonthsClamped(dueDate, interval);
+          return addMonthsClamped(dueDate, interval, rule.anchorDay);
         case 'year':
-          return addMonthsClamped(dueDate, interval * 12);
+          return addMonthsClamped(dueDate, interval * 12, rule.anchorDay);
       }
     }
   }

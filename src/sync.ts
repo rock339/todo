@@ -14,6 +14,7 @@ export type SyncChanges = {
 
 export type SyncResult = {
   cursor: number;
+  hasMore: boolean;
   lists: TodoList[];
   tasks: TodoTask[];
   tombstones: Tombstone[];
@@ -187,6 +188,7 @@ export async function requestSync(
 
   return {
     cursor: data.cursor,
+    hasMore: data.hasMore === true,
     lists: data.lists,
     tasks: data.tasks,
     tombstones: data.tombstones,

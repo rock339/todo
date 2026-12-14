@@ -15,11 +15,14 @@ struct Recurrence: Codable, Hashable {
     var kind: String
     var interval: Int?
     var unit: String?
+    /// 按月/按年推进时固化的"日"，避免 1/31→2/28→3/28 的月末漂移。
+    var anchorDay: Int?
 
-    init(kind: String, interval: Int? = nil, unit: String? = nil) {
+    init(kind: String, interval: Int? = nil, unit: String? = nil, anchorDay: Int? = nil) {
         self.kind = kind
         self.interval = interval
         self.unit = unit
+        self.anchorDay = anchorDay
     }
 }
 

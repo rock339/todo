@@ -25,6 +25,8 @@ data class Recurrence(
     val kind: String,
     val interval: Int? = null,
     val unit: String? = null,
+    /** 按月/按年推进时固化的"日"，避免 1/31→2/28→3/28 的月末漂移。 */
+    val anchorDay: Int? = null,
 )
 
 @Serializable

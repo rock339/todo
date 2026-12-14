@@ -411,7 +411,7 @@ func TestTombstoneDeletesAndResurrects(t *testing.T) {
 		t.Fatalf("newer task should still exist")
 	}
 
-	// Deleting a list writes a list tombstone and removes the row.
+	// 删除清单会级联删除其下任务，并为每个任务补一条任务墓碑（同事务）。
 	resp = mustSync(t, srv.URL, token, SyncRequest{
 		Cursor:  4,
 		BatchID: "del-list",
@@ -419,8 +419,18 @@ func TestTombstoneDeletesAndResurrects(t *testing.T) {
 			Tombstones: []Tombstone{{Entity: "list", ID: "l1", DeletedAt: t0 + 300}},
 		},
 	})
-	if resp.Cursor != 5 || len(resp.Lists) != 0 || len(resp.Tombstones) != 1 || resp.Tombstones[0].Entity != "list" {
+	if resp.Cursor != 6 || len(resp.Lists) != 0 || len(resp.Tasks) != 0 {
 		t.Fatalf("list deletion mismatch: %+v", resp)
+	}
+	if len(resp.Tombstones) != 2 {
+		t.Fatalf("want list+task tombstones, got %+v", resp.Tombstones)
+	}
+	entities := map[string]string{}
+	for _, tomb := range resp.Tombstones {
+		entities[tomb.Entity] = tomb.ID
+	}
+	if entities["list"] != "l1" || entities["task"] != "t1" {
+		t.Fatalf("cascade tombstones mismatch: %+v", resp.Tombstones)
 	}
 }
 
