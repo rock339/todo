@@ -38,6 +38,7 @@ fun SyncSheet(
     onSyncNow: () -> Unit,
     onLogout: () -> Unit,
     onGoToAuth: () -> Unit,
+    onOpenAccount: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -106,6 +107,14 @@ fun SyncSheet(
                         .heightIn(min = Ds.Space.X12),
                 ) {
                     Text(if (sync.syncing) "同步中…" else "立即同步")
+                }
+                OutlinedButton(
+                    onClick = onOpenAccount,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = Ds.Space.X12),
+                ) {
+                    Text("账户与安全")
                 }
                 OutlinedButton(
                     onClick = onLogout,

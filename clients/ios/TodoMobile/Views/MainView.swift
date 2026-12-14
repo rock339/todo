@@ -4,6 +4,7 @@ import SwiftUI
 struct MainView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showSyncSheet = false
+    @State private var showAccount = false
 
     var body: some View {
         NavigationStack {
@@ -11,6 +12,14 @@ struct MainView: View {
                 .navigationTitle("待办")
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showAccount = true
+                        } label: {
+                            Image(systemName: "person.crop.circle")
+                        }
+                        .accessibilityLabel("账户与安全")
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             showSyncSheet = true
@@ -31,6 +40,9 @@ struct MainView: View {
                 }
                 .sheet(isPresented: $showSyncSheet) {
                     SyncSheetView()
+                }
+                .sheet(isPresented: $showAccount) {
+                    AccountView()
                 }
         }
     }

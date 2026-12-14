@@ -20,6 +20,9 @@
 | 功能清单 | README「特性」 |
 | 从零部署与初始化管理员 | README「从零到可用」 |
 | 账户生命周期与权限 | README「账户与权限」、[api.md](api.md) |
+| 登录限流、锁定与邮箱验证 | README「账户与权限」、[api.md](api.md) |
+| CORS 白名单与环境变量 | README「从零到可用 → 部署提示」、[api.md](api.md) |
+| 移动端账户/改密/会话 | [clients/README.md](../clients/README.md) |
 | 管理后台 | README「管理后台」 |
 | API 错误码、分页、幂等 | [api.md](api.md) |
 | 技术架构与目录 | README「架构」「目录结构」 |

@@ -51,6 +51,10 @@ final class AppStore: ObservableObject {
     @Published private(set) var syncState: SyncUIState
     @Published private(set) var authBusy = false
     @Published private(set) var authError: String?
+    @Published private(set) var sessions: [SessionInfo] = []
+    @Published private(set) var accountBusy = false
+    @Published private(set) var accountMessage: String?
+    @Published private(set) var accountError: String?
 
     private let api: TodoAPIClient
     private let persistence: StatePersistence
@@ -144,7 +148,10 @@ final class AppStore: ObservableObject {
         mutate { $0.offlineMode = false }
     }
 
-    func logout() {
+    func logout() async {
+        if let token = state.session?.token {
+            try? await api.logout(token: token)
+        }
         mutate { state in
             state.session = nil
             state.cursor = 0
@@ -152,10 +159,92 @@ final class AppStore: ObservableObject {
             state.lastSyncAt = nil
         }
         syncState = SyncUIState()
+        sessions = []
+        accountMessage = nil
+        accountError = nil
     }
 
     func clearAuthError() {
         authError = nil
+    }
+
+    // MARK: - 账户与安全
+
+    func loadSessions() async {
+        guard let session = state.session, !accountBusy else { return }
+        accountBusy = true
+        accountError = nil
+        defer { accountBusy = false }
+        do {
+            sessions = try await api.sessions(token: session.token)
+        } catch {
+            accountError = accountMessage(for: error)
+        }
+    }
+
+    func revokeSession(id: String) async {
+        guard let session = state.session, !accountBusy else { return }
+        accountBusy = true
+        accountMessage = nil
+        accountError = nil
+        defer { accountBusy = false }
+        do {
+            try await api.revokeSession(token: session.token, sessionID: id)
+            accountMessage = "该设备已退出登录"
+            sessions = try await api.sessions(token: session.token)
+        } catch {
+            accountError = accountMessage(for: error)
+        }
+    }
+
+    func revokeOtherSessions() async {
+        guard let session = state.session, !accountBusy else { return }
+        accountBusy = true
+        accountMessage = nil
+        accountError = nil
+        defer { accountBusy = false }
+        do {
+            let revoked = try await api.revokeOtherSessions(token: session.token)
+            accountMessage = "已退出 \(revoked) 个其他设备"
+            sessions = try await api.sessions(token: session.token)
+        } catch {
+            accountError = accountMessage(for: error)
+        }
+    }
+
+    @discardableResult
+    func changePassword(currentPassword: String, newPassword: String) async -> Bool {
+        guard let session = state.session, !accountBusy else { return false }
+        if newPassword.count < 8 {
+            accountError = "新密码至少 8 位"
+            return false
+        }
+        accountBusy = true
+        accountMessage = nil
+        accountError = nil
+        defer { accountBusy = false }
+        do {
+            let revoked = try await api.changePassword(
+                token: session.token,
+                currentPassword: currentPassword,
+                newPassword: newPassword
+            )
+            accountMessage = "密码已更新，其他 \(revoked) 个设备已退出"
+            sessions = try await api.sessions(token: session.token)
+            return true
+        } catch {
+            accountError = accountMessage(for: error)
+            return false
+        }
+    }
+
+    func clearAccountFeedback() {
+        accountMessage = nil
+        accountError = nil
+    }
+
+    private func accountMessage(for error: Error) -> String {
+        (error as? APIError)?.message ?? "操作失败，请稍后重试"
     }
 
     // MARK: - 清单

@@ -24,6 +24,11 @@ protocol TodoAPIClient {
     func login(email: String, password: String) async throws -> Session
     func register(email: String, password: String) async throws -> Session
     func sync(token: String, cursor: Int64, batchId: String, changes: SyncChanges) async throws -> SyncResponse
+    func logout(token: String) async throws
+    func changePassword(token: String, currentPassword: String, newPassword: String) async throws -> Int
+    func sessions(token: String) async throws -> [SessionInfo]
+    func revokeSession(token: String, sessionID: String) async throws
+    func revokeOtherSessions(token: String) async throws -> Int
 }
 
 enum AppConfig {
@@ -39,7 +44,7 @@ enum AppConfig {
     }()
 }
 
-/// 只调用 server/main.go 暴露的 4 个路由，JSON 结构见 clients/README.md。
+/// 只调用 server 暴露的 API，JSON 结构见 clients/README.md 与 docs/api.md。
 struct URLSessionAPIClient: TodoAPIClient {
 
     private let baseURL: URL
@@ -59,7 +64,7 @@ struct URLSessionAPIClient: TodoAPIClient {
             token: nil
         )
         guard !response.token.isEmpty else { throw APIError.decoding }
-        return Session(token: response.token, email: response.email)
+        return Session(token: response.token, email: response.email, role: response.role)
     }
 
     func register(email: String, password: String) async throws -> Session {
@@ -69,7 +74,7 @@ struct URLSessionAPIClient: TodoAPIClient {
             token: nil
         )
         guard !response.token.isEmpty else { throw APIError.decoding }
-        return Session(token: response.token, email: response.email)
+        return Session(token: response.token, email: response.email, role: response.role)
     }
 
     func sync(token: String, cursor: Int64, batchId: String, changes: SyncChanges) async throws -> SyncResponse {
@@ -77,22 +82,91 @@ struct URLSessionAPIClient: TodoAPIClient {
         return try await post(path: "api/sync", body: body, token: token)
     }
 
+    func logout(token: String) async throws {
+        _ = try await perform(method: "POST", path: "api/auth/logout", body: nil, token: token)
+    }
+
+    func changePassword(token: String, currentPassword: String, newPassword: String) async throws -> Int {
+        struct Body: Encodable {
+            let currentPassword: String
+            let newPassword: String
+        }
+        struct Response: Decodable {
+            let revokedSessions: Int
+        }
+        let response: Response = try await post(
+            path: "api/auth/password",
+            body: Body(currentPassword: currentPassword, newPassword: newPassword),
+            token: token
+        )
+        return response.revokedSessions
+    }
+
+    func sessions(token: String) async throws -> [SessionInfo] {
+        struct Response: Decodable {
+            let sessions: [SessionInfo]
+        }
+        let response: Response = try await get(path: "api/sessions", token: token)
+        return response.sessions
+    }
+
+    func revokeSession(token: String, sessionID: String) async throws {
+        let encoded = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        _ = try await perform(method: "DELETE", path: "api/sessions/\(encoded)", body: nil, token: token)
+    }
+
+    func revokeOtherSessions(token: String) async throws -> Int {
+        struct Response: Decodable {
+            let revoked: Int
+        }
+        let data = try await perform(method: "DELETE", path: "api/sessions", body: nil, token: token)
+        do {
+            return try decoder.decode(Response.self, from: data).revoked
+        } catch {
+            throw APIError.decoding
+        }
+    }
+
+    // MARK: - 传输
+
     private func post<Body: Encodable, Response: Decodable>(
         path: String,
         body: Body,
         token: String?
     ) async throws -> Response {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
-        request.httpMethod = "POST"
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        let data: Data
         do {
-            request.httpBody = try encoder.encode(body)
+            data = try encoder.encode(body)
         } catch {
             throw APIError.decoding
         }
+        let responseData = try await perform(method: "POST", path: path, body: data, token: token)
+        do {
+            return try decoder.decode(Response.self, from: responseData)
+        } catch {
+            throw APIError.decoding
+        }
+    }
+
+    private func get<Response: Decodable>(path: String, token: String?) async throws -> Response {
+        let data = try await perform(method: "GET", path: path, body: nil, token: token)
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw APIError.decoding
+        }
+    }
+
+    private func perform(method: String, path: String, body: Data?, token: String?) async throws -> Data {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        if body != nil {
+            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = body
 
         let data: Data
         let response: URLResponse
@@ -108,11 +182,6 @@ struct URLSessionAPIClient: TodoAPIClient {
             if http.statusCode == 401 { throw APIError.unauthorized }
             throw APIError.status(http.statusCode, message ?? "请求失败（\(http.statusCode)）")
         }
-
-        do {
-            return try decoder.decode(Response.self, from: data)
-        } catch {
-            throw APIError.decoding
-        }
+        return data
     }
 }

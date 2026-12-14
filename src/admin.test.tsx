@@ -21,6 +21,7 @@ const users = [
     role: 'admin',
     displayName: '管理员',
     disabled: false,
+    emailVerified: true,
     createdAt: 1765756800000,
   },
   {
@@ -29,11 +30,19 @@ const users = [
     role: 'user',
     displayName: '',
     disabled: false,
+    emailVerified: false,
     createdAt: 1765756801000,
   },
 ];
 
-const settings = { siteName: '团队待办', allowRegistration: true, sessionDays: 30 };
+const settings = {
+  siteName: '团队待办',
+  allowRegistration: true,
+  sessionDays: 30,
+  requireEmailVerification: false,
+  maxLoginAttempts: 5,
+  lockoutMinutes: 15,
+};
 
 function mockAdminApi() {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -2869,3 +2869,21 @@ button {
     width: 100%;
   }
 }
+
+.verify-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-3);
+  margin: var(--ds-space-3) 0;
+  border: 1px solid var(--ds-color-warning);
+  border-radius: var(--ds-radius-2);
+  background: var(--ds-color-warning-soft);
+}
+
+.verify-banner p {
+  margin: 0;
+  font-size: var(--ds-font-size-caption);
+  line-height: var(--ds-line-height-caption);
+  color: var(--ds-color-warning);
+}

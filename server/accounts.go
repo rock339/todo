@@ -18,9 +18,14 @@ const (
 	settingSiteName          = "siteName"
 	settingAllowRegistration = "allowRegistration"
 	settingSessionDays       = "sessionDays"
+	settingRequireEmail      = "requireEmailVerification"
+	settingMaxLoginAttempts  = "maxLoginAttempts"
+	settingLockoutMinutes    = "lockoutMinutes"
 
-	defaultSiteName    = "To Do"
-	defaultSessionDays = 30
+	defaultSiteName         = "To Do"
+	defaultSessionDays      = 30
+	defaultMaxLoginAttempts = 5
+	defaultLockoutMinutes   = 15
 )
 
 // migrateColumns 给 0.1.x 的旧库补列；SQLite 不支持 ADD COLUMN IF NOT EXISTS。
@@ -33,6 +38,9 @@ func migrateColumns(db *sql.DB) error {
 		{"users", "role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"},
 		{"users", "disabled", "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"},
 		{"users", "display_name", "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"},
+		{"users", "email_verified", "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0"},
+		{"users", "failed_attempts", "ALTER TABLE users ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"},
+		{"users", "locked_until", "ALTER TABLE users ADD COLUMN locked_until INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "created_at", "ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "last_seen_at", "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "user_agent", "ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''"},
@@ -83,6 +91,9 @@ func seedSettings(db *sql.DB) error {
 		settingSiteName:          defaultSiteName,
 		settingAllowRegistration: "true",
 		settingSessionDays:       strconv.Itoa(defaultSessionDays),
+		settingRequireEmail:      "false",
+		settingMaxLoginAttempts:  strconv.Itoa(defaultMaxLoginAttempts),
+		settingLockoutMinutes:    strconv.Itoa(defaultLockoutMinutes),
 	}
 	for key, value := range defaults {
 		if _, err := db.Exec(`INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`, key, value); err != nil {
@@ -118,6 +129,8 @@ func (s *Store) Settings() (Settings, error) {
 		SiteName:          defaultSiteName,
 		AllowRegistration: true,
 		SessionDays:       defaultSessionDays,
+		MaxLoginAttempts:  defaultMaxLoginAttempts,
+		LockoutMinutes:    defaultLockoutMinutes,
 	}
 	rows, err := s.db.Query(`SELECT key, value FROM settings`)
 	if err != nil {
@@ -140,6 +153,16 @@ func (s *Store) Settings() (Settings, error) {
 			if days, err := strconv.Atoi(value); err == nil && days >= 1 && days <= 365 {
 				out.SessionDays = days
 			}
+		case settingRequireEmail:
+			out.RequireEmailVerification = value == "true" || value == "1"
+		case settingMaxLoginAttempts:
+			if attempts, err := strconv.Atoi(value); err == nil && attempts >= 1 && attempts <= 20 {
+				out.MaxLoginAttempts = attempts
+			}
+		case settingLockoutMinutes:
+			if minutes, err := strconv.Atoi(value); err == nil && minutes >= 1 && minutes <= 1440 {
+				out.LockoutMinutes = minutes
+			}
 		}
 	}
 	return out, rows.Err()
@@ -154,10 +177,19 @@ func (s *Store) UpdateSettings(next Settings) (Settings, error) {
 	if next.SessionDays < 1 || next.SessionDays > 365 {
 		return Settings{}, fmt.Errorf("会话有效期需在 1-365 天之间")
 	}
+	if next.MaxLoginAttempts < 1 || next.MaxLoginAttempts > 20 {
+		return Settings{}, fmt.Errorf("登录失败次数需在 1-20 之间")
+	}
+	if next.LockoutMinutes < 1 || next.LockoutMinutes > 1440 {
+		return Settings{}, fmt.Errorf("锁定时长需在 1-1440 分钟之间")
+	}
 	values := map[string]string{
 		settingSiteName:          next.SiteName,
 		settingAllowRegistration: boolString(next.AllowRegistration),
 		settingSessionDays:       strconv.Itoa(next.SessionDays),
+		settingRequireEmail:      boolString(next.RequireEmailVerification),
+		settingMaxLoginAttempts:  strconv.Itoa(next.MaxLoginAttempts),
+		settingLockoutMinutes:    strconv.Itoa(next.LockoutMinutes),
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -230,8 +262,8 @@ func (s *Store) SetupAdmin(email, password, siteName, userAgent, ip string) (*Us
 		return nil, "", ErrAlreadyInitialized
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO users (id, email, password_hash, role, disabled, display_name, seq, created_at)
-		 VALUES (?, ?, ?, ?, 0, ?, 0, ?)`,
+		`INSERT INTO users (id, email, password_hash, role, disabled, display_name, email_verified, seq, created_at)
+		 VALUES (?, ?, ?, ?, 0, ?, 1, 0, ?)`,
 		id, email, passwordHash, RoleAdmin, "管理员", createdAt,
 	); err != nil {
 		return nil, "", err
@@ -257,18 +289,21 @@ func (s *Store) SetupAdmin(email, password, siteName, userAgent, ip string) (*Us
 		return nil, "", err
 	}
 	return &User{
-		ID: id, Email: email, Role: RoleAdmin, DisplayName: "管理员", CreatedAt: createdAt,
+		ID: id, Email: email, Role: RoleAdmin, DisplayName: "管理员",
+		EmailVerified: true, CreatedAt: createdAt,
 	}, token, nil
 }
 
 func (s *Store) UserByID(id string) (*User, error) {
 	var (
-		user     User
-		disabled int
+		user          User
+		disabled      int
+		emailVerified int
 	)
 	err := s.db.QueryRow(
-		`SELECT id, email, role, display_name, disabled, created_at FROM users WHERE id = ?`, id,
-	).Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &user.CreatedAt)
+		`SELECT id, email, role, display_name, disabled, email_verified, created_at
+		 FROM users WHERE id = ?`, id,
+	).Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &emailVerified, &user.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -276,6 +311,7 @@ func (s *Store) UserByID(id string) (*User, error) {
 		return nil, err
 	}
 	user.Disabled = disabled != 0
+	user.EmailVerified = emailVerified != 0
 	return &user, nil
 }
 
@@ -296,7 +332,10 @@ func (s *Store) ChangePassword(userID, currentPassword, newPassword string) erro
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID); err != nil {
+	if _, err := s.db.Exec(
+		`UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = 0 WHERE id = ?`,
+		newHash, userID,
+	); err != nil {
 		return err
 	}
 	return nil
@@ -493,7 +532,7 @@ func (s *Store) ListUsers(query string, limit, offset int) ([]User, int, error) 
 		return nil, 0, err
 	}
 	rows, err := s.db.Query(
-		`SELECT id, email, role, display_name, disabled, created_at FROM users`+where+
+		`SELECT id, email, role, display_name, disabled, email_verified, created_at FROM users`+where+
 			` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
 		append(args, limit, offset)...,
 	)
@@ -504,13 +543,15 @@ func (s *Store) ListUsers(query string, limit, offset int) ([]User, int, error) 
 	out := []User{}
 	for rows.Next() {
 		var (
-			user     User
-			disabled int
+			user          User
+			disabled      int
+			emailVerified int
 		)
-		if err := rows.Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &user.CreatedAt); err != nil {
+		if err := rows.Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &emailVerified, &user.CreatedAt); err != nil {
 			return nil, 0, err
 		}
 		user.Disabled = disabled != 0
+		user.EmailVerified = emailVerified != 0
 		out = append(out, user)
 	}
 	return out, total, rows.Err()
@@ -605,7 +646,7 @@ func (s *Store) DeleteUser(actor *User, targetID string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, table := range []string{"lists", "tasks", "tombstones", "sync_batches", "sessions", "password_resets"} {
+	for _, table := range []string{"lists", "tasks", "tombstones", "sync_batches", "sessions", "password_resets", "email_verifications"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, targetID); err != nil {
 			return err
 		}
@@ -627,7 +668,10 @@ func (s *Store) AdminSetPassword(targetID, newPassword string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, targetID)
+	result, err := tx.Exec(
+		`UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = 0 WHERE id = ?`,
+		newHash, targetID,
+	)
 	if err != nil {
 		return err
 	}
@@ -724,4 +768,86 @@ func boolInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// CreateEmailVerification issues a single-use token (SHA-256 stored) valid for 24h.
+func (s *Store) CreateEmailVerification(userID, email string) (string, error) {
+	token, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	id, err := randomHex(12)
+	if err != nil {
+		return "", err
+	}
+	now := nowMillis()
+	// 同一账号只保留最新一条未使用令牌。
+	if _, err := s.db.Exec(
+		`DELETE FROM email_verifications WHERE user_id = ? AND used_at = 0`, userID,
+	); err != nil {
+		return "", err
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO email_verifications (id, user_id, email, token_hash, created_at, expires_at, used_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		id, userID, email, hashToken(token), now, now+24*60*60*1000,
+	); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// VerifyEmail consumes a verification token and marks the account as verified.
+func (s *Store) VerifyEmail(token string) (*User, error) {
+	if token == "" {
+		return nil, ErrNotFound
+	}
+	var (
+		id        string
+		userID    string
+		expiresAt int64
+		usedAt    int64
+	)
+	err := s.db.QueryRow(
+		`SELECT id, user_id, expires_at, used_at FROM email_verifications WHERE token_hash = ?`,
+		hashToken(token),
+	).Scan(&id, &userID, &expiresAt, &usedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	now := nowMillis()
+	if usedAt != 0 || expiresAt <= now {
+		return nil, ErrNotFound
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE users SET email_verified = 1 WHERE id = ?`, userID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE email_verifications SET used_at = ? WHERE id = ?`, now, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.UserByID(userID)
+}
+
+// EmailVerified reports whether the given account has completed verification.
+func (s *Store) EmailVerified(userID string) (bool, error) {
+	var verified int
+	err := s.db.QueryRow(`SELECT email_verified FROM users WHERE id = ?`, userID).Scan(&verified)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	return verified != 0, nil
 }

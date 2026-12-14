@@ -41,6 +41,7 @@ function authErrorMessage(error: unknown, mode: 'login' | 'register'): string {
     if (error.status === 401) return '邮箱或密码不正确';
     if (error.status === 409) return '该邮箱已注册，请直接登录';
     if (error.status === 400) return error.message || '请检查邮箱与密码格式';
+    if (error.status === 403 || error.status === 429) return error.message;
     if (error.status === 0) return error.message;
   }
   return mode === 'login' ? '登录失败，请稍后重试' : '注册失败，请稍后重试';
@@ -140,6 +141,7 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
           token: auth.token,
           email: auth.email,
           role: auth.role,
+          emailVerified: auth.emailVerified,
           cursor: 0,
           lastSyncAt: null,
         };

@@ -33,6 +33,8 @@ var (
 	ErrLastAdmin          = errors.New("cannot remove the last admin")
 	ErrCannotModifySelf   = errors.New("cannot modify your own account here")
 	ErrInvalidPassword    = errors.New("current password is incorrect")
+	ErrEmailNotVerified   = errors.New("邮箱尚未验证")
+	ErrAlreadyVerified    = errors.New("邮箱已验证")
 )
 
 const (
@@ -49,15 +51,25 @@ const (
 
 // User is the account shape returned by the API (never includes password hashes).
 type User struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	Role        string `json:"role"`
-	DisplayName string `json:"displayName"`
-	Disabled    bool   `json:"disabled"`
-	CreatedAt   int64  `json:"createdAt"`
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	Role          string `json:"role"`
+	DisplayName   string `json:"displayName"`
+	Disabled      bool   `json:"disabled"`
+	EmailVerified bool   `json:"emailVerified"`
+	CreatedAt     int64  `json:"createdAt"`
 }
 
 func (u *User) IsAdmin() bool { return u != nil && u.Role == RoleAdmin }
+
+// AccountLockedError carries how long the login lock lasts.
+type AccountLockedError struct {
+	RetryAfter time.Duration
+}
+
+func (e *AccountLockedError) Error() string {
+	return "账号已锁定，请稍后重试"
+}
 
 // SessionInfo describes one login session; ID is the SHA-256 of the token.
 type SessionInfo struct {
@@ -72,9 +84,12 @@ type SessionInfo struct {
 
 // Settings are the runtime options editable from the admin console.
 type Settings struct {
-	SiteName          string `json:"siteName"`
-	AllowRegistration bool   `json:"allowRegistration"`
-	SessionDays       int    `json:"sessionDays"`
+	SiteName                 string `json:"siteName"`
+	AllowRegistration        bool   `json:"allowRegistration"`
+	SessionDays              int    `json:"sessionDays"`
+	RequireEmailVerification bool   `json:"requireEmailVerification"`
+	MaxLoginAttempts         int    `json:"maxLoginAttempts"`
+	LockoutMinutes           int    `json:"lockoutMinutes"`
 }
 
 // ResetRequest is a "forgot password" ticket handled by an administrator.
@@ -169,6 +184,9 @@ var schemaStatements = []string{
 		role TEXT NOT NULL DEFAULT 'user',
 		disabled INTEGER NOT NULL DEFAULT 0,
 		display_name TEXT NOT NULL DEFAULT '',
+		email_verified INTEGER NOT NULL DEFAULT 0,
+		failed_attempts INTEGER NOT NULL DEFAULT 0,
+		locked_until INTEGER NOT NULL DEFAULT 0,
 		seq INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL
 	)`,
@@ -208,6 +226,16 @@ var schemaStatements = []string{
 		resolved_by TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_password_resets_status ON password_resets(status, created_at)`,
+	`CREATE TABLE IF NOT EXISTS email_verifications (
+		id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		email TEXT NOT NULL,
+		token_hash TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used_at INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_email_verifications_token ON email_verifications(token_hash)`,
 	`CREATE TABLE IF NOT EXISTS lists (
 		user_id TEXT NOT NULL,
 		id TEXT NOT NULL,
@@ -360,8 +388,8 @@ func (s *Store) Register(email, password string) (*User, string, error) {
 		return nil, "", ErrSetupRequired
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO users (id, email, password_hash, role, disabled, display_name, seq, created_at)
-		 VALUES (?, ?, ?, ?, 0, '', 0, ?)`,
+		`INSERT INTO users (id, email, password_hash, role, disabled, display_name, email_verified, seq, created_at)
+		 VALUES (?, ?, ?, ?, 0, '', 0, 0, ?)`,
 		id, email, string(passwordHash), RoleUser, createdAt,
 	); err != nil {
 		if isUniqueViolation(err) {
@@ -380,42 +408,82 @@ func (s *Store) Register(email, password string) (*User, string, error) {
 }
 
 // Login verifies credentials and returns a fresh session token.
+// Consecutive failures lock the account for a configurable window.
 func (s *Store) Login(email, password, userAgent, ip string) (*User, string, error) {
 	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return nil, "", ErrInvalidCredentials
 	}
 	var (
-		id           string
-		passwordHash string
-		role         string
-		displayName  string
-		disabled     int
-		createdAt    int64
+		id            string
+		passwordHash  string
+		role          string
+		displayName   string
+		disabled      int
+		emailVerified int
+		failed        int
+		lockedUntil   int64
+		createdAt     int64
 	)
 	err := s.db.QueryRow(
-		`SELECT id, password_hash, role, display_name, disabled, created_at FROM users WHERE email = ?`,
+		`SELECT id, password_hash, role, display_name, disabled, email_verified,
+		        failed_attempts, locked_until, created_at
+		 FROM users WHERE email = ?`,
 		email,
-	).Scan(&id, &passwordHash, &role, &displayName, &disabled, &createdAt)
+	).Scan(&id, &passwordHash, &role, &displayName, &disabled, &emailVerified, &failed, &lockedUntil, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, "", err
 	}
-	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
-		return nil, "", ErrInvalidCredentials
-	}
 	if disabled != 0 {
 		return nil, "", ErrAccountDisabled
 	}
+
+	now := nowMillis()
+	if lockedUntil > now {
+		return nil, "", &AccountLockedError{RetryAfter: time.Duration(lockedUntil-now) * time.Millisecond}
+	}
+
+	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
+		settings, settingsErr := s.Settings()
+		if settingsErr != nil {
+			return nil, "", settingsErr
+		}
+		attempts := failed + 1
+		if attempts >= settings.MaxLoginAttempts {
+			lockMillis := int64(settings.LockoutMinutes) * 60 * 1000
+			until := now + lockMillis
+			if _, updateErr := s.db.Exec(
+				`UPDATE users SET failed_attempts = 0, locked_until = ? WHERE id = ?`, until, id,
+			); updateErr != nil {
+				return nil, "", updateErr
+			}
+			return nil, "", &AccountLockedError{RetryAfter: time.Duration(lockMillis) * time.Millisecond}
+		}
+		if _, updateErr := s.db.Exec(
+			`UPDATE users SET failed_attempts = ? WHERE id = ?`, attempts, id,
+		); updateErr != nil {
+			return nil, "", updateErr
+		}
+		return nil, "", ErrInvalidCredentials
+	}
+
+	// 登录成功：清空失败计数与锁定时间。
+	if _, err := s.db.Exec(
+		`UPDATE users SET failed_attempts = 0, locked_until = 0 WHERE id = ?`, id,
+	); err != nil {
+		return nil, "", err
+	}
+
 	token, err := s.createSession(id, userAgent, ip)
 	if err != nil {
 		return nil, "", err
 	}
 	return &User{
 		ID: id, Email: email, Role: role, DisplayName: displayName,
-		Disabled: false, CreatedAt: createdAt,
+		Disabled: false, EmailVerified: emailVerified != 0, CreatedAt: createdAt,
 	}, token, nil
 }
 
@@ -450,16 +518,17 @@ func (s *Store) Authenticate(token string) (*User, error) {
 		return nil, ErrUnauthorized
 	}
 	var (
-		user      User
-		expiresAt int64
-		disabled  int
-		tokenHash = hashToken(token)
+		user          User
+		expiresAt     int64
+		disabled      int
+		emailVerified int
+		tokenHash     = hashToken(token)
 	)
 	err := s.db.QueryRow(
-		`SELECT u.id, u.email, u.role, u.display_name, u.disabled, u.created_at, s.expires_at
+		`SELECT u.id, u.email, u.role, u.display_name, u.disabled, u.email_verified, u.created_at, s.expires_at
 		 FROM sessions s JOIN users u ON u.id = s.user_id
 		 WHERE s.token_hash = ?`, tokenHash,
-	).Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &user.CreatedAt, &expiresAt)
+	).Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &emailVerified, &user.CreatedAt, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
@@ -476,6 +545,7 @@ func (s *Store) Authenticate(token string) (*User, error) {
 		return nil, ErrAccountDisabled
 	}
 	user.Disabled = disabled != 0
+	user.EmailVerified = emailVerified != 0
 	// 顺手刷新 last_seen_at，便于会话列表展示；失败不影响鉴权结果。
 	_, _ = s.db.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowMillis(), tokenHash)
 	return &user, nil

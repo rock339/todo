@@ -38,8 +38,10 @@ struct SyncSheetView: View {
                         .disabled(store.syncState.syncing)
 
                         Button("退出登录", role: .destructive) {
-                            store.logout()
-                            dismiss()
+                            Task {
+                                await store.logout()
+                                dismiss()
+                            }
                         }
                         .frame(maxWidth: .infinity, minHeight: DS.Size.hitArea)
                     }

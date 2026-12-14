@@ -260,6 +260,7 @@ function UsersPanel({ token, currentEmail }: { token: string; currentEmail: stri
               <th scope="col">邮箱</th>
               <th scope="col">角色</th>
               <th scope="col">状态</th>
+              <th scope="col">验证</th>
               <th scope="col">创建时间</th>
               <th scope="col">操作</th>
             </tr>
@@ -283,6 +284,11 @@ function UsersPanel({ token, currentEmail }: { token: string; currentEmail: stri
                   <td>
                     <span className={`admin-badge ${user.disabled ? 'is-danger' : 'is-ok'}`}>
                       {user.disabled ? '已停用' : '正常'}
+                    </span>
+                  </td>
+                  <td>
+                    <span className={`admin-badge ${user.emailVerified ? 'is-ok' : ''}`}>
+                      {user.emailVerified ? '已验证' : '未验证'}
                     </span>
                   </td>
                   <td className="ds-num">{formatDateTime(user.createdAt)}</td>
@@ -372,7 +378,7 @@ function UsersPanel({ token, currentEmail }: { token: string; currentEmail: stri
             })}
             {users.length === 0 && (
               <tr>
-                <td colSpan={5} className="admin-empty">没有匹配的用户</td>
+                <td colSpan={6} className="admin-empty">没有匹配的用户</td>
               </tr>
             )}
           </tbody>
@@ -523,6 +529,32 @@ function SettingsPanel({ token }: { token: string }) {
               })}
             />
           </label>
+          <label className="ds-field">
+            <span>登录失败上限（次）</span>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={settings.maxLoginAttempts}
+              onChange={(event) => setSettings({
+                ...settings,
+                maxLoginAttempts: Number(event.target.value),
+              })}
+            />
+          </label>
+          <label className="ds-field">
+            <span>锁定时长（分钟）</span>
+            <input
+              type="number"
+              min={1}
+              max={1440}
+              value={settings.lockoutMinutes}
+              onChange={(event) => setSettings({
+                ...settings,
+                lockoutMinutes: Number(event.target.value),
+              })}
+            />
+          </label>
           <label className="admin-checkbox">
             <input
               type="checkbox"
@@ -533,6 +565,17 @@ function SettingsPanel({ token }: { token: string }) {
               })}
             />
             <span>允许新用户自助注册</span>
+          </label>
+          <label className="admin-checkbox">
+            <input
+              type="checkbox"
+              checked={settings.requireEmailVerification}
+              onChange={(event) => setSettings({
+                ...settings,
+                requireEmailVerification: event.target.checked,
+              })}
+            />
+            <span>要求邮箱验证后才能同步</span>
           </label>
           <button type="submit" className="ds-button ds-button-primary" disabled={busy}>
             {busy ? '保存中…' : '保存设置'}

@@ -75,6 +75,19 @@ struct Tombstone: Codable, Hashable {
 struct Session: Codable, Hashable {
     var token: String
     var email: String
+    var role: String? = nil
+    var emailVerified: Bool? = nil
+}
+
+/// 一次登录会话；id 是 Token 的 SHA-256，不是 Token 本身。
+struct SessionInfo: Codable, Identifiable, Hashable {
+    let id: String
+    var createdAt: Int64 = 0
+    var lastSeenAt: Int64 = 0
+    var expiresAt: Int64 = 0
+    var userAgent: String = ""
+    var ip: String = ""
+    var current: Bool = false
 }
 
 /// 本地持久化的完整状态，写入 Application Support/TodoMobile/state.json。
@@ -119,6 +132,7 @@ struct AuthRequest: Codable {
 struct AuthResponse: Codable {
     var token: String
     var email: String
+    var role: String?
 }
 
 struct APIErrorBody: Codable {

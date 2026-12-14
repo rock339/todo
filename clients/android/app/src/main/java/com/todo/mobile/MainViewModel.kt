@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.todo.mobile.data.AppState
+import com.todo.mobile.data.SessionInfo
 import com.todo.mobile.data.SyncUiState
 import com.todo.mobile.data.TodoRepository
 import com.todo.mobile.work.SyncScheduler
@@ -25,6 +26,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
+
+    private val _accountSessions = MutableStateFlow<List<SessionInfo>>(emptyList())
+    val accountSessions: StateFlow<List<SessionInfo>> = _accountSessions.asStateFlow()
+
+    private val _accountBusy = MutableStateFlow(false)
+    val accountBusy: StateFlow<Boolean> = _accountBusy.asStateFlow()
+
+    private val _accountMessage = MutableStateFlow<String?>(null)
+    val accountMessage: StateFlow<String?> = _accountMessage.asStateFlow()
+
+    private val _accountError = MutableStateFlow<String?>(null)
+    val accountError: StateFlow<String?> = _accountError.asStateFlow()
 
     init {
         viewModelScope.launch { repository.initialize() }
@@ -67,6 +80,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun logout() {
         viewModelScope.launch { repository.logout() }
+    }
+
+    fun refreshSessions() {
+        viewModelScope.launch {
+            _accountBusy.value = true
+            _accountError.value = null
+            repository.loadSessions()
+                .onSuccess { _accountSessions.value = it }
+                .onFailure { _accountError.value = it.message ?: "加载登录设备失败" }
+            _accountBusy.value = false
+        }
+    }
+
+    fun revokeSession(id: String) {
+        viewModelScope.launch {
+            _accountBusy.value = true
+            _accountMessage.value = null
+            _accountError.value = null
+            val result = repository.revokeSession(id)
+            if (result.ok) {
+                _accountMessage.value = result.message
+                repository.loadSessions().onSuccess { _accountSessions.value = it }
+            } else {
+                _accountError.value = result.message
+            }
+            _accountBusy.value = false
+        }
+    }
+
+    fun revokeOtherSessions() {
+        viewModelScope.launch {
+            _accountBusy.value = true
+            _accountMessage.value = null
+            _accountError.value = null
+            val result = repository.revokeOtherSessions()
+            if (result.ok) {
+                _accountMessage.value = result.message
+                repository.loadSessions().onSuccess { _accountSessions.value = it }
+            } else {
+                _accountError.value = result.message
+            }
+            _accountBusy.value = false
+        }
+    }
+
+    fun changePassword(currentPassword: String, newPassword: String) {
+        viewModelScope.launch {
+            _accountBusy.value = true
+            _accountMessage.value = null
+            _accountError.value = null
+            val result = repository.changePassword(currentPassword, newPassword)
+            if (result.ok) {
+                _accountMessage.value = result.message
+                repository.loadSessions().onSuccess { _accountSessions.value = it }
+            } else {
+                _accountError.value = result.message
+            }
+            _accountBusy.value = false
+        }
+    }
+
+    fun clearAccountFeedback() {
+        _accountMessage.value = null
+        _accountError.value = null
     }
 
     fun clearAuthError() {

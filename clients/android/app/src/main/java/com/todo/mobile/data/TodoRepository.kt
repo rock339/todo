@@ -254,8 +254,54 @@ class TodoRepository(context: Context) {
     }
 
     suspend fun logout() {
+        val token = _state.value.session?.token
+        if (token != null) {
+            runCatching { api.logout(token) }
+        }
         mutate { it.copy(session = null, cursor = 0, offlineMode = false, lastSyncAt = null) }
         _sync.update { SyncUiState() }
+    }
+
+    // ---- 账户与安全 ----
+
+    suspend fun loadSessions(): Result<List<SessionInfo>> {
+        val session = _state.value.session
+            ?: return Result.failure(ApiException(401, "未登录"))
+        return runCatching { api.listSessions(session.token) }
+    }
+
+    suspend fun revokeSession(sessionId: String): AuthResult {
+        val session = _state.value.session
+            ?: return AuthResult(false, "未登录")
+        return try {
+            api.revokeSession(session.token, sessionId)
+            AuthResult(true, "该设备已退出登录")
+        } catch (e: ApiException) {
+            AuthResult(false, e.message)
+        }
+    }
+
+    suspend fun revokeOtherSessions(): AuthResult {
+        val session = _state.value.session
+            ?: return AuthResult(false, "未登录")
+        return try {
+            val revoked = api.revokeOtherSessions(session.token)
+            AuthResult(true, "已退出 $revoked 个其他设备")
+        } catch (e: ApiException) {
+            AuthResult(false, e.message)
+        }
+    }
+
+    suspend fun changePassword(currentPassword: String, newPassword: String): AuthResult {
+        val session = _state.value.session
+            ?: return AuthResult(false, "未登录")
+        if (newPassword.length < 8) return AuthResult(false, "新密码至少 8 位")
+        return try {
+            val revoked = api.changePassword(session.token, currentPassword, newPassword)
+            AuthResult(true, "密码已更新，其他 $revoked 个设备已退出")
+        } catch (e: ApiException) {
+            AuthResult(false, e.message)
+        }
     }
 
     /** 不登录也能完整使用本地功能，与 Web 端一致。 */

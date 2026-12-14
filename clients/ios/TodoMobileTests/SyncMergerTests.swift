@@ -165,4 +165,20 @@ private final class NoopAPIClient: TodoAPIClient {
     func sync(token: String, cursor: Int64, batchId: String, changes: SyncChanges) async throws -> SyncResponse {
         SyncResponse(cursor: cursor)
     }
+
+    func logout(token: String) async throws {}
+
+    func changePassword(token: String, currentPassword: String, newPassword: String) async throws -> Int {
+        0
+    }
+
+    func sessions(token: String) async throws -> [SessionInfo] {
+        []
+    }
+
+    func revokeSession(token: String, sessionID: String) async throws {}
+
+    func revokeOtherSessions(token: String) async throws -> Int {
+        0
+    }
 }

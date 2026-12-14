@@ -8,6 +8,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.todo.mobile.data.AppState
+import com.todo.mobile.data.SessionInfo
 import com.todo.mobile.data.TodoList
 import com.todo.mobile.data.TodoTask
 import com.todo.mobile.data.todayKey
@@ -159,5 +160,55 @@ class TodoUiTest {
 
         compose.onNodeWithText("写周报").performClick()
         assertEquals("task_a", opened)
+    }
+
+    @Test
+    fun 账户页展示设备并支持吊销() {
+        var revoked: String? = null
+        compose.setContent {
+            TodoTheme {
+                AccountScreen(
+                    email = "me@example.com",
+                    role = "user",
+                    pendingCount = 2,
+                    lastSyncAt = null,
+                    sessions = listOf(
+                        SessionInfo(
+                            id = "s-current",
+                            createdAt = 1,
+                            lastSeenAt = 1,
+                            expiresAt = 2,
+                            userAgent = "Mozilla/5.0 (Macintosh)",
+                            ip = "127.0.0.1",
+                            current = true,
+                        ),
+                        SessionInfo(
+                            id = "s-other",
+                            createdAt = 1,
+                            lastSeenAt = 1,
+                            expiresAt = 2,
+                            userAgent = "Mozilla/5.0 (iPhone)",
+                            ip = "10.0.0.8",
+                            current = false,
+                        ),
+                    ),
+                    busy = false,
+                    message = null,
+                    error = null,
+                    onBack = {},
+                    onRefresh = {},
+                    onChangePassword = { _, _ -> },
+                    onRevoke = { revoked = it },
+                    onRevokeOthers = {},
+                    onLogout = {},
+                )
+            }
+        }
+
+        compose.onNodeWithText("me@example.com").assertExists()
+        compose.onNodeWithText("iPhone", substring = true).assertExists()
+        compose.onNodeWithText("吊销").performClick()
+
+        assertEquals("s-other", revoked)
     }
 }

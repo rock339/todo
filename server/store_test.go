@@ -136,6 +136,7 @@ func mustSync(t *testing.T, base, token string, req SyncRequest) SyncResponse {
 }
 
 func TestAuthFlowAndUnauthorized(t *testing.T) {
+	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
 	srv := newTestServer(t)
 	base := srv.URL
 	ensureAdmin(t, base)
@@ -233,8 +234,8 @@ func TestAuthFlowAndUnauthorized(t *testing.T) {
 	if res.StatusCode != http.StatusNoContent {
 		t.Fatalf("preflight status = %d, want 204", res.StatusCode)
 	}
-	if res.Header.Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("preflight allow-origin = %q", res.Header.Get("Access-Control-Allow-Origin"))
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+		t.Fatalf("preflight allow-origin = %q", got)
 	}
 	if !strings.Contains(res.Header.Get("Access-Control-Allow-Headers"), "Authorization") {
 		t.Fatalf("preflight allow-headers = %q", res.Header.Get("Access-Control-Allow-Headers"))

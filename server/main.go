@@ -8,22 +8,40 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxRequestBody = 8 << 20 // 8 MiB is plenty for a sync batch
 
 type apiServer struct {
-	store *Store
+	store         *Store
+	sender        EmailSender
+	publicBaseURL string
+	limiter       *loginRateLimiter
 }
 
-// newHandler wires the API routes and the SPA/static file fallback.
+// newHandler wires the API routes with defaults suitable for `go run` and tests.
 func newHandler(store *Store, webDir string) http.Handler {
-	api := &apiServer{store: store}
+	publicBase := strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
+	if publicBase == "" {
+		publicBase = "http://localhost:8080"
+	}
+	return newHandlerWith(store, webDir, LogEmailSender{}, publicBase, parseCORSOrigins(os.Getenv("CORS_ALLOWED_ORIGINS")))
+}
+
+func newHandlerWith(store *Store, webDir string, sender EmailSender, publicBaseURL string, policy corsPolicy) http.Handler {
+	api := &apiServer{
+		store:         store,
+		sender:        sender,
+		publicBaseURL: strings.TrimRight(publicBaseURL, "/"),
+		limiter:       newLoginRateLimiter(20, 5*time.Minute),
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/api/health", api.handleHealth)
@@ -36,6 +54,8 @@ func newHandler(store *Store, webDir string) http.Handler {
 	mux.HandleFunc("/api/auth/me", api.handleMe)
 	mux.HandleFunc("/api/auth/password", api.handleChangePassword)
 	mux.HandleFunc("/api/auth/forgot", api.handleForgot)
+	mux.HandleFunc("/api/auth/verify-email", api.handleVerifyEmail)
+	mux.HandleFunc("/api/auth/verification/resend", api.handleResendVerification)
 
 	mux.HandleFunc("/api/sessions", api.handleSessions)
 	mux.HandleFunc("/api/sessions/", api.handleSessionByID)
@@ -51,7 +71,7 @@ func newHandler(store *Store, webDir string) http.Handler {
 	mux.HandleFunc("/api/sync", api.handleSync)
 	mux.HandleFunc("/api/", api.handleAPINotFound)
 	mux.Handle("/", staticHandler(webDir))
-	return withCORS(mux)
+	return withCORS(mux, policy)
 }
 
 func main() {
@@ -76,11 +96,20 @@ func main() {
 	addr := ":" + strings.TrimPrefix(port, ":")
 	absDB, _ := filepath.Abs(dbPath)
 	absWeb, _ := filepath.Abs(*webDir)
-	log.Printf("todo-sync listening on http://0.0.0.0%s db=%s web=%s", addr, absDB, absWeb)
+	publicBase := envOr("PUBLIC_BASE_URL", "http://localhost:"+strings.TrimPrefix(port, ":"))
+	corsPolicy := parseCORSOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if len(corsPolicy.allowed) == 0 && !corsPolicy.wildcard {
+		log.Printf("CORS：仅允许同源请求（可用 CORS_ALLOWED_ORIGINS 配置白名单）")
+	} else if corsPolicy.wildcard {
+		log.Printf("CORS：允许所有来源（CORS_ALLOWED_ORIGINS=*），生产环境不建议")
+	} else {
+		log.Printf("CORS：白名单 %d 个来源", len(corsPolicy.allowed))
+	}
+	log.Printf("todo-sync listening on http://0.0.0.0%s db=%s web=%s public=%s", addr, absDB, absWeb, publicBase)
 	if needed, _ := store.SetupNeeded(); needed {
 		log.Printf("尚未初始化管理员：打开 http://localhost%s/ 完成引导，或设置 TODO_ADMIN_EMAIL / TODO_ADMIN_PASSWORD 自动创建", addr)
 	}
-	if err := http.ListenAndServe(addr, newHandler(store, *webDir)); err != nil {
+	if err := http.ListenAndServe(addr, newHandlerWith(store, *webDir, LogEmailSender{}, publicBase, corsPolicy)); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
 }
@@ -166,6 +195,12 @@ func errorCodeFor(status int, message string) string {
 		return "CANNOT_MODIFY_SELF"
 	case ErrInvalidPassword.Error():
 		return "INVALID_PASSWORD"
+	case ErrEmailNotVerified.Error():
+		return "EMAIL_NOT_VERIFIED"
+	case ErrAlreadyVerified.Error():
+		return "ALREADY_VERIFIED"
+	case "账号已锁定，请稍后重试":
+		return "ACCOUNT_LOCKED"
 	case "invalid json":
 		return "INVALID_JSON"
 	case "invalid cursor":
@@ -250,6 +285,26 @@ func (a *apiServer) requireAdmin(w http.ResponseWriter, r *http.Request) (*User,
 	}
 	if !user.IsAdmin() {
 		writeError(w, http.StatusForbidden, "需要管理员权限")
+		return nil, "", false
+	}
+	return user, token, true
+}
+
+// requireVerified rejects business endpoints for unverified accounts when the
+// instance has requireEmailVerification enabled.
+func (a *apiServer) requireVerified(w http.ResponseWriter, r *http.Request) (*User, string, bool) {
+	user, token, ok := a.authenticate(w, r)
+	if !ok {
+		return nil, "", false
+	}
+	settings, err := a.store.Settings()
+	if err != nil {
+		log.Printf("load settings: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return nil, "", false
+	}
+	if settings.RequireEmailVerification && !user.EmailVerified {
+		writeError(w, http.StatusForbidden, ErrEmailNotVerified.Error())
 		return nil, "", false
 	}
 	return user, token, true
@@ -393,6 +448,7 @@ func (a *apiServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.register",
 		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
 	})
+	a.sendVerification(user)
 	writeJSON(w, http.StatusOK, authResponse{
 		Token: token, Email: user.Email, Role: user.Role, User: user,
 	})
@@ -403,23 +459,48 @@ func (a *apiServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip := clientIP(r)
+	if allowed, retryAfter := a.limiter.allow(ip); !allowed {
+		seconds := int(retryAfter.Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
 	var creds credentials
 	if !decodeJSON(w, r, &creds) {
 		return
 	}
-	user, token, err := a.store.Login(creds.Email, creds.Password, r.UserAgent(), clientIP(r))
+	user, token, err := a.store.Login(creds.Email, creds.Password, r.UserAgent(), ip)
 	if err != nil {
+		a.limiter.fail(ip)
+		var locked *AccountLockedError
+		if errors.As(err, &locked) {
+			seconds := int(locked.RetryAfter.Seconds())
+			if seconds < 1 {
+				seconds = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			a.store.Audit(AuditEntry{
+				ActorEmail: normalizeEmail(creds.Email), Action: "auth.account_locked",
+				Detail: "retry after " + strconv.Itoa(seconds) + "s", IP: ip,
+			})
+			writeError(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		switch {
 		case errors.Is(err, ErrInvalidCredentials):
 			a.store.Audit(AuditEntry{
 				ActorEmail: normalizeEmail(creds.Email), Action: "auth.login_failed",
-				Detail: "invalid credentials", IP: clientIP(r),
+				Detail: "invalid credentials", IP: ip,
 			})
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 		case errors.Is(err, ErrAccountDisabled):
 			a.store.Audit(AuditEntry{
 				ActorEmail: normalizeEmail(creds.Email), Action: "auth.login_failed",
-				Detail: "account disabled", IP: clientIP(r),
+				Detail: "account disabled", IP: ip,
 			})
 			writeError(w, http.StatusForbidden, ErrAccountDisabled.Error())
 		default:
@@ -428,9 +509,10 @@ func (a *apiServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	a.limiter.reset(ip)
 	a.store.Audit(AuditEntry{
 		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.login",
-		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+		TargetID: user.ID, TargetEmail: user.Email, IP: ip,
 	})
 	writeJSON(w, http.StatusOK, authResponse{
 		Token: token, Email: user.Email, Role: user.Role, User: user,
@@ -536,6 +618,70 @@ func (a *apiServer) handleForgot(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+}
+
+type verifyEmailRequest struct {
+	Token string `json:"token"`
+}
+
+func (a *apiServer) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req verifyEmailRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	user, err := a.store.VerifyEmail(req.Token)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "验证链接无效或已过期")
+			return
+		}
+		log.Printf("verify email: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	a.store.Audit(AuditEntry{
+		ActorID: user.ID, ActorEmail: user.Email, Action: "auth.email_verified",
+		TargetID: user.ID, TargetEmail: user.Email, IP: clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+}
+
+func (a *apiServer) handleResendVerification(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := a.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if user.EmailVerified {
+		writeError(w, http.StatusConflict, ErrAlreadyVerified.Error())
+		return
+	}
+	a.sendVerification(user)
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "email": user.Email})
+}
+
+// sendVerification issues a token and hands the link to the configured sender.
+// Delivery failures never break registration; they are only logged.
+func (a *apiServer) sendVerification(user *User) {
+	if a.sender == nil {
+		return
+	}
+	token, err := a.store.CreateEmailVerification(user.ID, user.Email)
+	if err != nil {
+		log.Printf("create email verification: %v", err)
+		return
+	}
+	link := a.publicBaseURL + "/verify?token=" + url.QueryEscape(token)
+	if err := a.sender.SendVerification(user.Email, link); err != nil {
+		log.Printf("send email verification to %s: %v", user.Email, err)
+	}
 }
 
 // ---- 会话 ----
@@ -895,7 +1041,7 @@ func (a *apiServer) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := a.authenticate(w, r)
+	user, _, ok := a.requireVerified(w, r)
 	if !ok {
 		return
 	}
@@ -930,23 +1076,6 @@ func (a *apiServer) handleSync(w http.ResponseWriter, r *http.Request) {
 
 func (a *apiServer) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "not found")
-}
-
-// withCORS allows the Vite dev server (any origin) to call the API.
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		header := w.Header()
-		header.Set("Access-Control-Allow-Origin", "*")
-		header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		header.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
-		header.Set("Access-Control-Max-Age", "86400")
-		header.Add("Vary", "Origin")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // staticHandler serves the built frontend, falling back to index.html so that

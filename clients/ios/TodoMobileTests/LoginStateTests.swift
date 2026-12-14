@@ -13,10 +13,18 @@ final class LoginStateTests: XCTestCase {
             Session(token: "token-2", email: "new@example.com")
         )
         var syncResult: Result<SyncResponse, APIError> = .success(SyncResponse(cursor: 5))
+        var sessionsResult: Result<[SessionInfo], APIError> = .success([])
+        var changePasswordResult: Result<Int, APIError> = .success(1)
+        var revokeOtherResult: Result<Int, APIError> = .success(0)
+        var revokeError: APIError? = nil
+        var logoutError: APIError? = nil
 
         private(set) var lastCursor: Int64?
         private(set) var lastBatchId: String?
         private(set) var lastChanges: SyncChanges?
+        private(set) var revokedSessionIDs: [String] = []
+        private(set) var logoutCalls = 0
+        private(set) var lastPasswordChange: (String, String)?
 
         func login(email: String, password: String) async throws -> Session {
             try loginResult.get()
@@ -31,6 +39,29 @@ final class LoginStateTests: XCTestCase {
             lastBatchId = batchId
             lastChanges = changes
             return try syncResult.get()
+        }
+
+        func logout(token: String) async throws {
+            logoutCalls += 1
+            if let logoutError { throw logoutError }
+        }
+
+        func changePassword(token: String, currentPassword: String, newPassword: String) async throws -> Int {
+            lastPasswordChange = (currentPassword, newPassword)
+            return try changePasswordResult.get()
+        }
+
+        func sessions(token: String) async throws -> [SessionInfo] {
+            try sessionsResult.get()
+        }
+
+        func revokeSession(token: String, sessionID: String) async throws {
+            if let revokeError { throw revokeError }
+            revokedSessionIDs.append(sessionID)
+        }
+
+        func revokeOtherSessions(token: String) async throws -> Int {
+            try revokeOtherResult.get()
         }
     }
 
@@ -94,13 +125,14 @@ final class LoginStateTests: XCTestCase {
     }
 
     func testLogoutClearsSessionButKeepsLocalDataAndPending() async {
-        let (store, _, _) = makeStore()
+        let (store, api, _) = makeStore()
         _ = await store.login(email: "me@example.com", password: "12345678")
         _ = store.addList("工作")
         XCTAssertFalse(store.state.pending.isEmpty)
 
-        store.logout()
+        await store.logout()
 
+        XCTAssertEqual(api.logoutCalls, 1)
         XCTAssertNil(store.state.session)
         XCTAssertEqual(store.state.cursor, 0)
         XCTAssertEqual(store.state.lists.count, 1)
@@ -137,5 +169,63 @@ final class LoginStateTests: XCTestCase {
         XCTAssertNil(store.state.session)
         XCTAssertEqual(store.syncState.error, "登录已过期，请重新登录")
         XCTAssertNil(persistence.state.session)
+    }
+
+    func testChangePasswordSuccessRevokesOtherSessionsAndReloads() async {
+        let api = FakeAPIClient()
+        api.changePasswordResult = .success(2)
+        api.sessionsResult = .success([
+            SessionInfo(id: "s1", userAgent: "Mac", ip: "127.0.0.1", current: true),
+        ])
+        let (store, _, _) = makeStore(
+            state: AppState(session: Session(token: "token-1", email: "me@example.com")),
+            api: api
+        )
+
+        let ok = await store.changePassword(currentPassword: "password123", newPassword: "newpassword123")
+
+        XCTAssertTrue(ok)
+        XCTAssertEqual(api.lastPasswordChange?.0, "password123")
+        XCTAssertEqual(api.lastPasswordChange?.1, "newpassword123")
+        XCTAssertEqual(store.accountMessage, "密码已更新，其他 2 个设备已退出")
+        XCTAssertEqual(store.sessions.count, 1)
+        XCTAssertFalse(store.accountBusy)
+    }
+
+    func testChangePasswordFailureSurfacesServerMessage() async {
+        let api = FakeAPIClient()
+        api.changePasswordResult = .failure(.status(400, "current password is incorrect"))
+        let (store, _, _) = makeStore(
+            state: AppState(session: Session(token: "token-1", email: "me@example.com")),
+            api: api
+        )
+
+        let ok = await store.changePassword(currentPassword: "wrong", newPassword: "newpassword123")
+
+        XCTAssertFalse(ok)
+        XCTAssertEqual(store.accountError, "current password is incorrect")
+        XCTAssertNil(store.accountMessage)
+    }
+
+    func testRevokeSessionCallsAPIAndReloads() async {
+        let api = FakeAPIClient()
+        api.sessionsResult = .success([
+            SessionInfo(id: "s1", userAgent: "Mac", current: true),
+            SessionInfo(id: "s2", userAgent: "iPhone", current: false),
+        ])
+        let (store, _, _) = makeStore(
+            state: AppState(session: Session(token: "token-1", email: "me@example.com")),
+            api: api
+        )
+
+        await store.loadSessions()
+        XCTAssertEqual(store.sessions.count, 2)
+
+        api.sessionsResult = .success([SessionInfo(id: "s1", userAgent: "Mac", current: true)])
+        await store.revokeSession(id: "s2")
+
+        XCTAssertEqual(api.revokedSessionIDs, ["s2"])
+        XCTAssertEqual(store.accountMessage, "该设备已退出登录")
+        XCTAssertEqual(store.sessions.map(\.id), ["s1"])
     }
 }

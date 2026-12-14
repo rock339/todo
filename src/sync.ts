@@ -23,6 +23,7 @@ export type SyncSession = {
   token: string;
   email: string;
   role?: 'admin' | 'user';
+  emailVerified?: boolean;
   cursor: number;
   lastSyncAt: number | null;
 };
@@ -83,8 +84,8 @@ async function postJson<T>(
 export async function loginApi(
   email: string,
   password: string,
-): Promise<{ token: string; email: string; role?: 'admin' | 'user' }> {
-  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown }>('/auth/login', {
+): Promise<{ token: string; email: string; role?: 'admin' | 'user'; emailVerified?: boolean }> {
+  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown; user?: { emailVerified?: unknown } }>('/auth/login', {
     email,
     password,
   });
@@ -92,14 +93,15 @@ export async function loginApi(
     throw new SyncError(0, '登录响应格式不正确');
   }
   const role = data.role === 'admin' || data.role === 'user' ? data.role : undefined;
-  return { token: data.token, email: data.email, role };
+  const emailVerified = typeof data.user?.emailVerified === 'boolean' ? data.user.emailVerified : undefined;
+  return { token: data.token, email: data.email, role, emailVerified };
 }
 
 export async function registerApi(
   email: string,
   password: string,
-): Promise<{ token: string; email: string; role?: 'admin' | 'user' }> {
-  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown }>(
+): Promise<{ token: string; email: string; role?: 'admin' | 'user'; emailVerified?: boolean }> {
+  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown; user?: { emailVerified?: unknown } }>(
     '/auth/register',
     { email, password },
   );
@@ -107,7 +109,8 @@ export async function registerApi(
     throw new SyncError(0, '注册响应格式不正确');
   }
   const role = data.role === 'admin' || data.role === 'user' ? data.role : undefined;
-  return { token: data.token, email: data.email, role };
+  const emailVerified = typeof data.user?.emailVerified === 'boolean' ? data.user.emailVerified : undefined;
+  return { token: data.token, email: data.email, role, emailVerified };
 }
 
 export function collectChanges(state: TodoState): {
@@ -210,6 +213,8 @@ export function loadSyncSession(): SyncSession | null {
         parsed.role === 'admin' || parsed.role === 'user'
           ? parsed.role
           : undefined,
+      emailVerified:
+        typeof parsed.emailVerified === 'boolean' ? parsed.emailVerified : undefined,
       cursor: Math.max(0, Math.floor(parsed.cursor)),
       lastSyncAt:
         typeof parsed.lastSyncAt === 'number' ? parsed.lastSyncAt : null,

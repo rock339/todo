@@ -62,6 +62,7 @@ fun Tombstone.pendingKey(): String = pendingKey(entity, id)
 data class Session(
     val token: String,
     val email: String,
+    val role: String = "user",
 )
 
 /** 本地持久化的完整状态，落在 filesDir/todo-state.json。 */
@@ -112,7 +113,7 @@ data class SyncResponse(
 data class AuthRequest(val email: String, val password: String)
 
 @Serializable
-data class AuthResponse(val token: String, val email: String)
+data class AuthResponse(val token: String, val email: String, val role: String = "user")
 
 @Serializable
 data class ApiErrorBody(val error: String? = null)

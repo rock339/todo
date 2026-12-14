@@ -8,6 +8,7 @@ export type AuthUser = {
   role: Role;
   displayName: string;
   disabled: boolean;
+  emailVerified: boolean;
   createdAt: number;
 };
 
@@ -31,6 +32,9 @@ export type SystemSettings = {
   siteName: string;
   allowRegistration: boolean;
   sessionDays: number;
+  requireEmailVerification: boolean;
+  maxLoginAttempts: number;
+  lockoutMinutes: number;
 };
 
 export type AuditEntry = {
@@ -150,6 +154,14 @@ export function changePassword(
 
 export function requestPasswordReset(email: string): Promise<{ ok: boolean }> {
   return request('/auth/forgot', { method: 'POST', body: { email } });
+}
+
+export function verifyEmail(token: string): Promise<{ user: AuthUser }> {
+  return request('/auth/verify-email', { method: 'POST', body: { token } });
+}
+
+export function resendVerification(token: string): Promise<{ ok: boolean; email: string }> {
+  return request('/auth/verification/resend', { method: 'POST', token });
 }
 
 // ---- 会话 ----

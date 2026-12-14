@@ -9,6 +9,10 @@ services:
       PORT: "8080"
       DB_PATH: /data/todo.db
       TODO_SITE_NAME: ${TODO_SITE_NAME:-To Do}
+      # 跨域白名单（逗号分隔）；留空表示仅同源
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      # 验证邮件中的外部地址
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       # 可选：首次启动自动创建管理员；留空则打开网页完成引导
       TODO_ADMIN_EMAIL: ${TODO_ADMIN_EMAIL:-}
       TODO_ADMIN_PASSWORD: ${TODO_ADMIN_PASSWORD:-}

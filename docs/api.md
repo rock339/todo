@@ -6,11 +6,11 @@
 - 请求与响应：`application/json; charset=utf-8`
 - 请求体上限：8 MiB
 - 时间：毫秒时间戳（`number`）
-- CORS：当前对所有来源开放（部署时建议放到同源反向代理后）
+- CORS：默认仅同源。跨域需要在服务端用 `CORS_ALLOWED_ORIGINS` 配置白名单（逗号分隔），未命中的跨域预检返回 403；`*` 可显式放开但不建议用于生产。
 
 ## 1. 鉴权
 
-除 `/api/health`、`/api/setup/*`、`/api/auth/register`、`/api/auth/login`、`/api/auth/forgot` 外，所有接口都需要：
+除 `/api/health`、`/api/setup/*`、`/api/auth/register`、`/api/auth/login`、`/api/auth/forgot`、`/api/auth/verify-email` 外，所有接口都需要：
 
 ```http
 Authorization: Bearer <token>
@@ -26,6 +26,13 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 | `user` | 待办数据同步与自己的会话管理 |
 
 账号被停用后：无法登录（403 `ACCOUNT_DISABLED`），已有会话立即吊销（后续请求 401）。
+
+登录保护：
+
+- 同一账号连续失败达到 `maxLoginAttempts`（默认 5）后锁定 `lockoutMinutes`（默认 15）分钟，返回 429 `ACCOUNT_LOCKED`。
+- 同一 IP 在 5 分钟内最多 20 次失败，超出返回 429 `TOO_MANY_REQUESTS`。
+- 成功登录会清零账号失败计数；管理员重置密码会同时解除锁定。
+- 响应头 `Retry-After` 给出建议等待秒数。
 
 ## 2. 统一错误格式
 
@@ -44,6 +51,10 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 | 400 | `WEAK_PASSWORD` | 密码不足 8 位 |
 | 400 | `INVALID_PASSWORD` | 当前密码不正确 |
 | 400 | `INVALID_CURSOR` | 同步 cursor 为负 |
+| 403 | `EMAIL_NOT_VERIFIED` | 实例要求邮箱验证，但账号尚未验证（仅影响同步等业务接口） |
+| 403 | `ALREADY_VERIFIED` | 邮箱已验证，无需重发 |
+| 429 | `ACCOUNT_LOCKED` | 账号因连续登录失败被锁定 |
+| 429 | `TOO_MANY_REQUESTS` | 同一 IP 登录失败过于频繁 |
 | 400 | `INVALID_BATCH_ID` | batchId 为空或超过 128 字符 |
 | 400 | `BAD_REQUEST` | 其他参数校验失败（分页、设置等） |
 | 401 | `UNAUTHORIZED` | 缺少 / 失效 / 过期的 Token |
@@ -136,8 +147,9 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 ```
 
 成功 `200`：`{ token, email, role, user }`，新账号角色固定为 `user`。
+注册成功后会通过 `EmailSender` 发送验证邮件；默认实现只把链接写入服务端日志（`http://<PUBLIC_BASE_URL>/verify?token=...`）。
 
-错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD`，403 `REGISTRATION_CLOSED`，409 `EMAIL_TAKEN`。
+错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD`，403 `REGISTRATION_CLOSED`，409 `EMAIL_TAKEN`，409 `SETUP_REQUIRED`（实例尚未初始化）。
 
 ### POST /api/auth/login
 
@@ -147,7 +159,21 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 
 成功 `200`：`{ token, email, role, user }`。每次登录都会新建一个会话。
 
-错误：401 `UNAUTHORIZED`，403 `ACCOUNT_DISABLED`。
+错误：401 `UNAUTHORIZED`，403 `ACCOUNT_DISABLED`，429 `ACCOUNT_LOCKED` / `TOO_MANY_REQUESTS`（见「登录保护」）。
+
+### POST /api/auth/verify-email
+
+无需鉴权，验证链接落地页使用。
+
+```json
+{ "token": "…" }
+```
+
+成功 `200`：`{ "user": { … "emailVerified": true } }`。Token 单次使用、24 小时有效；无效或过期返回 404。
+
+### POST /api/auth/verification/resend
+
+鉴权：需要。为当前未验证账号重新签发验证邮件，返回 `202 { ok, email }`。已验证账号返回 409 `ALREADY_VERIFIED`。
 
 ### POST /api/auth/logout
 
@@ -303,12 +329,30 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 ### GET /api/admin/settings
 
 ```json
-{ "settings": { "siteName": "团队待办", "allowRegistration": true, "sessionDays": 30 } }
+{
+  "settings": {
+    "siteName": "团队待办",
+    "allowRegistration": true,
+    "sessionDays": 30,
+    "requireEmailVerification": false,
+    "maxLoginAttempts": 5,
+    "lockoutMinutes": 15
+  }
+}
 ```
 
 ### PUT /api/admin/settings
 
-请求体为完整设置对象；`siteName` 1–80 字符，`sessionDays` 1–365，否则 400。
+请求体为完整设置对象：
+
+| 字段 | 范围 |
+| --- | --- |
+| `siteName` | 1–80 字符 |
+| `sessionDays` | 1–365 |
+| `maxLoginAttempts` | 1–20 |
+| `lockoutMinutes` | 1–1440 |
+
+`requireEmailVerification` 为 true 时，未验证账号调用 `/api/sync` 返回 403 `EMAIL_NOT_VERIFIED`；登录与会话接口不受影响，便于重发验证邮件。
 
 ### GET /api/admin/audit
 

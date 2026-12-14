@@ -46,6 +46,10 @@ fun TodoApp(viewModel: MainViewModel) {
     val online by viewModel.online.collectAsState()
     val authBusy by viewModel.authBusy.collectAsState()
     val authError by viewModel.authError.collectAsState()
+    val accountSessions by viewModel.accountSessions.collectAsState()
+    val accountBusy by viewModel.accountBusy.collectAsState()
+    val accountMessage by viewModel.accountMessage.collectAsState()
+    val accountError by viewModel.accountError.collectAsState()
 
     TodoTheme {
         if (state.session == null && !state.offlineMode) {
@@ -63,6 +67,38 @@ fun TodoApp(viewModel: MainViewModel) {
         var selectedSmartId by rememberSaveable { mutableStateOf<String?>(null) }
         var detailTaskId by rememberSaveable { mutableStateOf<String?>(null) }
         var showSyncSheet by remember { mutableStateOf(false) }
+        var showAccount by rememberSaveable { mutableStateOf(false) }
+
+        LaunchedEffect(showAccount) {
+            if (showAccount) viewModel.refreshSessions()
+        }
+
+        val activeSession = state.session
+        if (showAccount && activeSession != null) {
+            AccountScreen(
+                email = activeSession.email,
+                role = activeSession.role,
+                pendingCount = state.pending.size,
+                lastSyncAt = sync.lastSyncAt ?: state.lastSyncAt,
+                sessions = accountSessions,
+                busy = accountBusy,
+                message = accountMessage,
+                error = accountError,
+                onBack = {
+                    showAccount = false
+                    viewModel.clearAccountFeedback()
+                },
+                onRefresh = viewModel::refreshSessions,
+                onChangePassword = viewModel::changePassword,
+                onRevoke = viewModel::revokeSession,
+                onRevokeOthers = viewModel::revokeOtherSessions,
+                onLogout = {
+                    showAccount = false
+                    viewModel.logout()
+                },
+            )
+            return@TodoTheme
+        }
 
         val selectedList = state.lists.firstOrNull { it.id == selectedListId }
         val selectedSmart = SmartList.fromId(selectedSmartId)
@@ -163,6 +199,10 @@ fun TodoApp(viewModel: MainViewModel) {
                 onGoToAuth = {
                     showSyncSheet = false
                     viewModel.goToAuth()
+                },
+                onOpenAccount = {
+                    showSyncSheet = false
+                    showAccount = true
                 },
             )
         }

@@ -9,6 +9,7 @@ import {
   formatDateTime,
   listSessions,
   requestPasswordReset,
+  resendVerification,
   revokeOtherSessions,
   revokeSession,
   type SessionInfo,
@@ -86,6 +87,7 @@ export function SyncPanel({
   const [importError, setImportError] = useState<string | null>(null);
   const [importedSummary, setImportedSummary] = useState<string | null>(null);
   const [forgotMessage, setForgotMessage] = useState<string | null>(null);
+  const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -136,6 +138,17 @@ export function SyncPanel({
       setForgotMessage('如果该邮箱已注册，申请已提交给管理员，请等待管理员发放临时密码。');
     } catch (err) {
       setForgotMessage(err instanceof Error ? err.message : '提交失败，请稍后重试');
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!session) return;
+    setVerifyMessage(null);
+    try {
+      await resendVerification(session.token);
+      setVerifyMessage('验证邮件已重新发送（未配置邮件服务时写入服务端日志）。');
+    } catch (err) {
+      setVerifyMessage(err instanceof Error ? err.message : '发送失败，请稍后重试');
     }
   };
 
@@ -202,6 +215,20 @@ export function SyncPanel({
                     <dd className="ds-num">{formatSyncTime(lastSyncAt)}</dd>
                   </div>
                 </dl>
+
+                {session.emailVerified === false && (
+                  <div className="verify-banner" role="status">
+                    <p>邮箱尚未验证。管理员开启「要求邮箱验证」后，未验证账号将无法同步。</p>
+                    <button
+                      type="button"
+                      className="ds-button ds-button-secondary"
+                      onClick={() => void handleResendVerification()}
+                    >
+                      重新发送验证邮件
+                    </button>
+                    {verifyMessage && <p className="sync-note">{verifyMessage}</p>}
+                  </div>
+                )}
 
                 {error && (
                   <p className="sync-error" role="alert">

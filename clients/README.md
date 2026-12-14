@@ -239,10 +239,12 @@ Android 与 iOS 使用同一套本地优先策略，与 Web 的 `src/store.ts` /
 | 增量同步 + 墓碑 + LWW + 幂等 | ✅ | ✅ | ✅ |
 | 离线缓存 | localStorage | JSON 文件 | JSON 文件 |
 | 后台同步 | SW / 页面定时 | WorkManager 15 分钟 + 前台恢复 | 前台恢复触发 |
+| 账户与安全页 / 修改密码 / 会话吊销 | ✅ | ✅ | ✅ |
+| 邮箱验证状态与重发 | ✅ | — | — |
 | 应用角标、系统级提醒 | 浏览器通知 | 未实现 | 未实现 |
 | 导入 / 导出 | ✅ | 未实现 | 未实现 |
 
-> 原生端未实现的能力是本次范围外的最小化取舍，不影响同步契约。
+> 原生端未实现的能力是本次范围外的最小化取舍，不影响同步契约。账户、会话、验证与管理后台的完整 HTTP 契约见 [../docs/api.md](../docs/api.md)。
 
 ---
 
@@ -270,12 +272,13 @@ app/src/main/java/com/todo/mobile/
 │   ├── Models.kt             # 与服务端 JSON 一一对应
 │   ├── SyncMerger.kt         # 纯逻辑：收集变更 / 合并增量（可单测）
 │   ├── TodoRepository.kt     # 本地优先变更 + 同步编排
-│   ├── ApiClient.kt          # 4 个路由
+│   ├── ApiClient.kt          # 鉴权、同步、会话、改密
 │   ├── LocalStore.kt         # JSON 缓存
 │   ├── NetworkMonitor.kt     # 在线状态
 │   ├── DateKeys.kt / Recurrence.kt
 ├── ui/
 │   ├── TodoApp.kt            # 顶栏、导航、同步面板入口
+│   ├── AccountScreen.kt      # 账户信息、改密、登录设备、退出登录
 │   ├── screens/AuthScreen.kt
 │   ├── screens/ListsScreen.kt
 │   ├── screens/TasksScreen.kt
@@ -320,11 +323,11 @@ cd clients/android
 | 类型 | 文件 | 用例数 | 结果 |
 | --- | --- | --- | --- |
 | JVM 单测 | `app/src/test/.../SyncMergerTest.kt` | 5 | **5/5 通过** |
-| Compose UI | `app/src/androidTest/.../TodoUiTest.kt` | 5 | 编译通过；**未运行**（环境无 `/dev/kvm`，无法启动模拟器） |
+| Compose UI | `app/src/androidTest/.../TodoUiTest.kt` | 6 | 编译通过；**未运行**（环境无 `/dev/kvm`，无法启动模拟器） |
 
 JVM 单测覆盖：变更收集（记录 + 墓碑）、远端合并与 pending 清理、请求期间本地再修改的保护、清单墓碑级联、孤儿任务清理。
 
-Compose UI 覆盖：登录表单提交、注册模式切换、清单与智能清单展示、点击圆圈完成任务、点击标题进入详情。
+Compose UI 覆盖：登录表单提交、注册模式切换、清单与智能清单展示、点击圆圈完成任务、点击标题进入详情、账户页设备展示与吊销。
 
 ---
 
@@ -353,7 +356,7 @@ ios/
 │   ├── Models/{Models,DateKeys,RecurrenceRules}.swift
 │   ├── Networking/APIClient.swift
 │   ├── Store/{AppStore,SyncMerger,StatePersistence}.swift
-│   ├── Views/{RootView,AuthView,MainView,ListsView,TasksView,TaskDetailView,SyncSheetView,Components}.swift
+│   ├── Views/{RootView,AuthView,MainView,ListsView,TasksView,TaskDetailView,SyncSheetView,AccountView,Components}.swift
 │   └── Assets.xcassets
 └── TodoMobileTests/{LoginStateTests,SyncMergerTests}.swift
 ```
@@ -376,7 +379,7 @@ open TodoMobile.xcodeproj
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
-| 全部 Swift 源码语法解析 | `swiftc -parse`（Swift 6.0.3 Linux 工具链） | 通过（19 个文件，仅有工具链缺 libc 的告警） |
+| 全部 Swift 源码语法解析 | `swiftc -parse`（Swift 6.0.3 Linux 工具链） | 通过（20 个文件，仅有工具链缺 libc 的告警） |
 | 工程文件结构 | 花括号/圆括号配对、对象 ID 长度 24 位 | 通过 |
 | `Info.plist` | XML 结构检查 | 通过 |
 
@@ -384,7 +387,9 @@ open TodoMobile.xcodeproj
 
 - `xcodebuild build`、`xcodebuild test`：环境无 Xcode。
 - 尝试用 Linux SwiftPM 运行纯逻辑 XCTest，失败于缺少系统链接器与 libc 头文件（`ld` 不存在、`sys/param.h` 缺失），且 `@Published` 依赖的 Combine 在 Linux 不可用。
-- 因此 `TodoMobileTests` 中的 13 个 XCTest 用例**仅通过语法解析，未执行**。
+- 因此 `TodoMobileTests` 中的 17 个 XCTest 用例**仅通过语法解析，未执行**。
+
+账户与安全：iOS 在 `MainView` 左上角提供「账户与安全」入口，支持修改密码、查看/吊销登录设备与退出登录；协议实现见 `Networking/APIClient.swift` 与 `Store/AppStore.swift`。
 
 ---
 
@@ -392,8 +397,8 @@ open TodoMobile.xcodeproj
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| Go 测试 | `cd server && go test ./...` | 通过：14 个测试函数 / 24 个用例（含 10 个子测试） |
-| Web 测试 | `npm test` | 通过：5 个文件 / 24 项（原 18 + 新增 UI 6） |
+| Go 测试 | `cd server && go test ./...` | 通过：27 个测试函数 / 40 个用例 |
+| Web 测试 | `npm test` | 通过：9 个文件 / 38 项 |
 | Web 类型检查 | `npm run typecheck` | 通过 |
 | Web Lint | `npm run lint` | 通过 |
 | Android Debug 构建 | `./gradlew :app:assembleDebug` | 成功，产出 `app-debug.apk` |
@@ -414,4 +419,4 @@ open TodoMobile.xcodeproj
 - **后台同步频率**：WorkManager 最小周期 15 分钟；iOS 只在回到前台时同步，未接入 BGTaskScheduler。
 - **提醒**：原生端只保存并展示 `reminderAt`，未调度本地通知。
 - **未实现的业务能力**：附件、子步骤、标签、清单共享、搜索、导入导出。
-- **LWW 时钟依赖**、**Token 不可吊销**、**无限流**等服务端限制与 Web 版一致，客户端未额外补偿。
+- **LWW 时钟依赖**、**IP 限流为单实例内存**（多实例不共享窗口）、**邮箱验证默认只写日志** 等服务端限制与 Web 版一致，客户端未额外补偿。

@@ -510,20 +510,31 @@ func TestAdminSettingsAndRegistrationToggle(t *testing.T) {
 	}
 
 	// 参数校验。
-	for _, payload := range []Settings{
-		{SiteName: "", AllowRegistration: true, SessionDays: 30},
-		{SiteName: "ok", AllowRegistration: true, SessionDays: 0},
-		{SiteName: "ok", AllowRegistration: true, SessionDays: 400},
-	} {
+	valid := Settings{
+		SiteName: "ok", AllowRegistration: true, SessionDays: 30,
+		MaxLoginAttempts: 5, LockoutMinutes: 15,
+	}
+	if !envelope.Settings.RequireEmailVerification && envelope.Settings.MaxLoginAttempts != 5 {
+		t.Fatalf("unexpected security defaults: %+v", envelope.Settings)
+	}
+	invalid := []Settings{
+		{SiteName: "", AllowRegistration: true, SessionDays: 30, MaxLoginAttempts: 5, LockoutMinutes: 15},
+		{SiteName: "ok", AllowRegistration: true, SessionDays: 0, MaxLoginAttempts: 5, LockoutMinutes: 15},
+		{SiteName: "ok", AllowRegistration: true, SessionDays: 400, MaxLoginAttempts: 5, LockoutMinutes: 15},
+		{SiteName: "ok", AllowRegistration: true, SessionDays: 30, MaxLoginAttempts: 0, LockoutMinutes: 15},
+		{SiteName: "ok", AllowRegistration: true, SessionDays: 30, MaxLoginAttempts: 5, LockoutMinutes: 0},
+	}
+	for _, payload := range invalid {
 		if status, _ := doJSON(t, http.MethodPut, base+"/api/admin/settings", payload, admin.Token); status != http.StatusBadRequest {
 			t.Fatalf("invalid settings %+v status = %d", payload, status)
 		}
 	}
 
 	// 关闭注册。
-	status, raw = doJSON(t, http.MethodPut, base+"/api/admin/settings", Settings{
-		SiteName: "生产站点", AllowRegistration: false, SessionDays: 7,
-	}, admin.Token)
+	valid.SiteName = "生产站点"
+	valid.AllowRegistration = false
+	valid.SessionDays = 7
+	status, raw = doJSON(t, http.MethodPut, base+"/api/admin/settings", valid, admin.Token)
 	if status != http.StatusOK {
 		t.Fatalf("update settings status = %d body=%s", status, raw)
 	}
@@ -567,6 +578,7 @@ func TestAdminSettingsAndRegistrationToggle(t *testing.T) {
 	// 普通用户不能改设置。
 	if status, _ := doJSON(t, http.MethodPut, base+"/api/admin/settings", Settings{
 		SiteName: "hacked", AllowRegistration: true, SessionDays: 30,
+		MaxLoginAttempts: 5, LockoutMinutes: 15,
 	}, userToken); status != http.StatusForbidden {
 		t.Fatalf("user update settings status = %d", status)
 	}
