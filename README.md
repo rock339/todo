@@ -6,13 +6,29 @@
 
 ## 简介
 
-本仓库包含一个可直接部署的 Web 应用（PWA）和一个轻量同步服务：
+本仓库包含一个可直接部署的 Web 应用（PWA）、一个轻量同步服务，以及 Android / iOS 两个原生客户端：
 
 - 前端：React 18 + TypeScript + Vite，数据落在 `localStorage`，无网络时功能完整可用。
 - 服务端：Go `net/http` + SQLite（纯 Go 驱动，无需 CGO），提供注册、登录与增量同步接口。
 - 同步模型：按用户维护单调递增的 `seq` 游标，客户端推送变更并拉取增量；删除使用墓碑，冲突按最后写入胜出（LWW），批次以 `batchId` 幂等。
+- 原生端：Android 用 Kotlin + Jetpack Compose，iOS 用 SwiftUI，均复用同一份契约与离线优先策略，详见 [clients/README.md](clients/README.md)。
 
 项目默认中文界面，面向桌面与移动浏览器。
+
+## 三端
+
+| 端 | 技术栈 | 位置 | 状态 |
+| --- | --- | --- | --- |
+| Web | React 18 + TypeScript + Vite（PWA） | `src/`、`public/` | 已构建、24 项测试通过 |
+| Android | Kotlin 2.0 + Jetpack Compose + OkHttp + WorkManager | `clients/android/` | `assembleDebug` 成功；JVM 单测 5/5；Compose UI 测试已编译未运行 |
+| iOS | SwiftUI + URLSession + XCTest | `clients/ios/` | 源码与 Xcode 工程齐备；本环境无 Xcode，**未编译**（仅语法级自检） |
+
+三端共用同一套 API 契约：`/api/auth/register`、`/api/auth/login`、`/api/sync`，包含 `seq` 游标、墓碑、LWW、`batchId` 幂等与孤儿任务保护。
+完整字段、错误码与客户端合并规则见 [clients/README.md](clients/README.md)。
+
+- Android 默认连接 `http://10.0.2.2:8080`（模拟器访问宿主机），可用 `-Ptodo.apiBaseUrl=...` 覆盖。
+- iOS 默认连接 `http://127.0.0.1:8080`，可在 `clients/ios/Config/Info.plist` 的 `TodoAPIBaseURL` 修改。
+- 两端均支持不登录离线使用，登录后把本地待同步队列增量上传。
 
 ## 特性
 
@@ -103,6 +119,8 @@
 | 服务端 | Go 1.25、`net/http` |
 | 存储 | SQLite（`modernc.org/sqlite`，纯 Go，无 CGO） |
 | 鉴权 | bcrypt 密码哈希 + 随机 Bearer Token（服务端仅存 SHA-256） |
+| Android | Kotlin 2.0、Jetpack Compose、OkHttp、WorkManager |
+| iOS | SwiftUI、URLSession、XCTest |
 
 ## 目录结构
 
@@ -131,12 +149,17 @@
 │   ├── syncStatus.ts          # 同步状态文案
 │   ├── styles.css             # --ds-* 设计变量与布局
 │   ├── components/            # Sidebar / TaskView / TaskDetail / SyncPanel / ConfirmDialog / Icons
-│   └── *.test.ts              # Vitest 单元测试（4 个文件 18 项）
+│   ├── app.test.tsx           # 主链路 UI 测试（登录/清单/完成/离线补传/导入导出）
+│   └── *.test.ts              # Vitest 单元测试（5 个文件 24 项）
 ├── server/
 │   ├── go.mod / go.sum
 │   ├── main.go                # HTTP 路由、CORS、静态资源
 │   ├── store.go               # SQLite、鉴权、同步与 LWW
-│   └── store_test.go          # Go 测试（7 个测试函数）
+│   └── *_test.go              # Go 测试（14 个测试函数 / 24 个用例）
+├── clients/
+│   ├── README.md              # 三端共用的 API 契约与客户端说明
+│   ├── android/               # Kotlin + Jetpack Compose 工程
+│   └── ios/                   # SwiftUI 工程与 XCTest
 ├── docs/
 │   ├── README.md              # 文档索引
 │   └── release-notes-v0.1.0.md
@@ -197,9 +220,29 @@ go run . --web ../dist
 ```bash
 npm run lint        # ESLint
 npm run typecheck   # tsc -b
-npm test            # Vitest
+npm test            # Vitest（含 UI 主链路）
 npm run test:server # Go 测试
 ```
+
+### 原生客户端
+
+Android（需要 JDK 17 与 Android SDK 34）：
+
+```bash
+cd clients/android
+./gradlew :app:assembleDebug        # 产出 app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:testDebugUnitTest    # 同步合并逻辑单测
+./gradlew :app:connectedDebugAndroidTest  # 需要模拟器/真机
+```
+
+iOS（需要 macOS + Xcode 16）：
+
+```bash
+cd clients/ios
+open TodoMobile.xcodeproj
+```
+
+两端的服务端地址、构建细节、测试结果与已知限制见 [clients/README.md](clients/README.md)。
 
 ## 数据模型与同步协议
 
@@ -425,7 +468,8 @@ sudo systemctl enable --now todo-sync
 - **单节点 SQLite**：单连接写入，不支持多实例水平扩展；数据库文件损坏需从备份恢复。
 - **深色主题未做**：当前仅浅色主题。
 - **后台推送未做**：提醒依赖页面打开时的定时检查，关闭页面后不会提醒。
-- **原生端未构建**：目前只有 Web/PWA，Android 与 iOS 客户端尚未实现。
+- **原生端能力有限**：Android 与 iOS 已实现登录、清单/任务、完成与删除、离线缓存与增量同步；提醒通知、导入导出、附件、子步骤、标签与清单共享尚未实现。iOS 工程在本环境未编译（无 Xcode），只在源码层面做了语法自检。
+- **原生端后台同步**：Android 依赖 WorkManager（系统最小 15 分钟），iOS 仅在回到前台时同步，未接 BGTaskScheduler。
 - **未实现的能力**：任务搜索、标签、附件、清单共享、子步骤。
 - **端到端脚本不在仓库内**：交付记录中的 E2E 断言无法在本仓库直接复跑（见下节）。
 
@@ -441,6 +485,7 @@ sudo systemctl enable --now todo-sync
 
 - 前端状态模型、同步客户端、重复规则、备份校验与界面实现。
 - Go 同步服务的数据模型、事务化同步、LWW 判定、幂等批次与测试。
+- Android（Kotlin + Compose）与 iOS（SwiftUI）客户端的源码、Xcode 工程与三端测试。
 - README、CHANGELOG、VERSION、docs 与发布说明的整理。
 
 人工负责需求边界、数据契约确认、代码审查与最终提交。AI 不对生产环境表现作任何保证。
@@ -451,16 +496,21 @@ sudo systemctl enable --now todo-sync
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| 前端单元测试 | `npm test` | 4 个测试文件、**18 项全部通过** |
-| Go 测试 | `npm run test:server`（`go test ./...`） | **7 个测试函数、11 个用例全部通过** |
+| 前端单元 + UI 测试 | `npm test` | 5 个测试文件、**24 项全部通过**（原 18 项 + 新增 6 项主链路 UI） |
+| Go 测试 | `npm run test:server`（`go test ./...`） | **14 个测试函数、24 个用例全部通过** |
 | Lint | `npm run lint` | 无错误 |
 | 类型检查 | `npm run typecheck` | 通过 |
 | 生产构建 | `npm run build` | 成功（Vite 5） |
+| Android Debug 构建 | `./gradlew :app:assembleDebug` | 成功（AGP 8.5.2 / Gradle 8.7 / JDK 17） |
+| Android JVM 单测 | `./gradlew :app:testDebugUnitTest` | **5/5 通过** |
+| Android UI 测试 | `./gradlew :app:assembleDebugAndroidTest` | 编译成功；`connectedDebugAndroidTest` **未执行**（环境无 `/dev/kvm`） |
+| iOS 编译 / 测试 | `xcodebuild` | **未执行**（环境无 Xcode）；仅用 `swiftc -parse` 做语法自检 |
 | 端到端回归 | 交付记录 | **47 项断言**；仓库未包含 e2e 脚本，本次未复跑，需人工复核 |
 
-前端测试覆盖：重复规则与月末钳制、备份导出/导入校验、reducer 的待同步标记/墓碑/级联删除/重复任务推进/远端合并保护、变更收集与快照清理。
+前端测试覆盖：重复规则与月末钳制、备份导出/导入校验、reducer 的待同步标记/墓碑/级联删除/重复任务推进/远端合并保护、变更收集与快照清理；新增 UI 主链路覆盖登录成功/失败、创建清单、完成任务进入待同步队列、离线写入后恢复在线自动补传、导出与导入。
 
-Go 测试覆盖：注册登录与未授权访问、推送与增量拉取、墓碑删除与复活、LWW 忽略旧记录、批次幂等、孤儿任务跳过、非法 cursor 与 batchId。
+Go 测试覆盖：注册登录与未授权访问、注册/登录失败分支、推送与增量拉取、墓碑删除/传播与复活、LWW 忽略旧记录与同时间戳、批次幂等、跨用户隔离（数据、batchId、cursor）、孤儿任务跳过、非法 cursor/batchId。
+
 
 ### 需人工复核点
 
@@ -471,4 +521,4 @@ Go 测试覆盖：注册登录与未授权访问、推送与增量拉取、墓�
 5. 时区与日期边界：`YYYY-MM-DD` 日期键在跨时区、跨夏令时场景下的表现。
 6. 导入导出：大体量数据、异常 JSON 与版本兼容性的手工回归。
 7. 端到端 47 项断言：仓库未附带脚本，需要在具备环境后重新执行并留档。
-8. 原生端（Android/iOS）尚未构建，跨端需求需另行排期。
+8. 原生端：Android 与 iOS 已按同一契约实现；iOS 需在有 Xcode 的机器上首次编译与签名，Android Compose UI 测试需在模拟器/真机上补跑。

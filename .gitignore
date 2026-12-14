@@ -18,3 +18,19 @@ logs/
 # 系统与编辑器
 .DS_Store
 Thumbs.db
+
+# Android 构建产物与本地配置
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/
+clients/android/local.properties
+clients/android/.kotlin/
+clients/android/captures/
+
+# iOS 构建产物与 Xcode 用户数据
+clients/ios/DerivedData/
+clients/ios/build/
+clients/ios/.build/
+clients/ios/*.xcworkspace/xcuserdata/
+clients/ios/*.xcodeproj/xcuserdata/
+clients/ios/*.xcodeproj/project.xcworkspace/xcuserdata/
