@@ -1,0 +1,19 @@
+services:
+  todo:
+    build: .
+    image: todo-sync:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      DB_PATH: /data/todo.db
+      TODO_SITE_NAME: ${TODO_SITE_NAME:-To Do}
+      # 可选：首次启动自动创建管理员；留空则打开网页完成引导
+      TODO_ADMIN_EMAIL: ${TODO_ADMIN_EMAIL:-}
+      TODO_ADMIN_PASSWORD: ${TODO_ADMIN_PASSWORD:-}
+    volumes:
+      - todo-data:/data
+
+volumes:
+  todo-data:

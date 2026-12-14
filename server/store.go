@@ -25,6 +25,14 @@ var (
 	ErrEmailTaken         = errors.New("email already registered")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrUnauthorized       = errors.New("unauthorized")
+	ErrAccountDisabled    = errors.New("account disabled")
+	ErrRegistrationClosed = errors.New("registration is closed")
+	ErrSetupRequired      = errors.New("setup required")
+	ErrAlreadyInitialized = errors.New("already initialized")
+	ErrNotFound           = errors.New("not found")
+	ErrLastAdmin          = errors.New("cannot remove the last admin")
+	ErrCannotModifySelf   = errors.New("cannot modify your own account here")
+	ErrInvalidPassword    = errors.New("current password is incorrect")
 )
 
 const (
@@ -32,6 +40,65 @@ const (
 	// maxBatchIDLen bounds the idempotency key accepted by /api/sync.
 	maxBatchIDLen = 128
 )
+
+// RoleAdmin can access /api/admin/*.
+const (
+	RoleAdmin = "admin"
+	RoleUser  = "user"
+)
+
+// User is the account shape returned by the API (never includes password hashes).
+type User struct {
+	ID          string `json:"id"`
+	Email       string `json:"email"`
+	Role        string `json:"role"`
+	DisplayName string `json:"displayName"`
+	Disabled    bool   `json:"disabled"`
+	CreatedAt   int64  `json:"createdAt"`
+}
+
+func (u *User) IsAdmin() bool { return u != nil && u.Role == RoleAdmin }
+
+// SessionInfo describes one login session; ID is the SHA-256 of the token.
+type SessionInfo struct {
+	ID         string `json:"id"`
+	CreatedAt  int64  `json:"createdAt"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+	ExpiresAt  int64  `json:"expiresAt"`
+	UserAgent  string `json:"userAgent"`
+	IP         string `json:"ip"`
+	Current    bool   `json:"current"`
+}
+
+// Settings are the runtime options editable from the admin console.
+type Settings struct {
+	SiteName          string `json:"siteName"`
+	AllowRegistration bool   `json:"allowRegistration"`
+	SessionDays       int    `json:"sessionDays"`
+}
+
+// ResetRequest is a "forgot password" ticket handled by an administrator.
+type ResetRequest struct {
+	ID         string `json:"id"`
+	UserID     string `json:"userId"`
+	Email      string `json:"email"`
+	Status     string `json:"status"`
+	CreatedAt  int64  `json:"createdAt"`
+	ResolvedAt int64  `json:"resolvedAt"`
+}
+
+// AuditEntry is one security-relevant action.
+type AuditEntry struct {
+	ID          int64  `json:"id"`
+	ActorID     string `json:"actorId"`
+	ActorEmail  string `json:"actorEmail"`
+	Action      string `json:"action"`
+	TargetID    string `json:"targetId"`
+	TargetEmail string `json:"targetEmail"`
+	Detail      string `json:"detail"`
+	IP          string `json:"ip"`
+	CreatedAt   int64  `json:"createdAt"`
+}
 
 var emailPattern = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
 
@@ -99,15 +166,48 @@ var schemaStatements = []string{
 		id TEXT PRIMARY KEY,
 		email TEXT UNIQUE NOT NULL,
 		password_hash TEXT NOT NULL,
+		role TEXT NOT NULL DEFAULT 'user',
+		disabled INTEGER NOT NULL DEFAULT 0,
+		display_name TEXT NOT NULL DEFAULT '',
 		seq INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL
 	)`,
 	`CREATE TABLE IF NOT EXISTS sessions (
 		token_hash TEXT PRIMARY KEY,
 		user_id TEXT NOT NULL,
-		expires_at INTEGER NOT NULL
+		created_at INTEGER NOT NULL DEFAULT 0,
+		last_seen_at INTEGER NOT NULL DEFAULT 0,
+		expires_at INTEGER NOT NULL,
+		user_agent TEXT NOT NULL DEFAULT '',
+		ip TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+	`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS audit_logs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		actor_id TEXT NOT NULL DEFAULT '',
+		actor_email TEXT NOT NULL DEFAULT '',
+		action TEXT NOT NULL,
+		target_id TEXT NOT NULL DEFAULT '',
+		target_email TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		ip TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)`,
+	`CREATE TABLE IF NOT EXISTS password_resets (
+		id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		email TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending',
+		created_at INTEGER NOT NULL,
+		resolved_at INTEGER NOT NULL DEFAULT 0,
+		resolved_by TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_password_resets_status ON password_resets(status, created_at)`,
 	`CREATE TABLE IF NOT EXISTS lists (
 		user_id TEXT NOT NULL,
 		id TEXT NOT NULL,
@@ -174,6 +274,15 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// 兼容 0.1.x 的旧库：补列与默认设置，失败则拒绝启动而不是带着半套 schema 运行。
+	if err := migrateColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate columns: %w", err)
+	}
+	if err := seedSettings(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("seed settings: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -211,100 +320,165 @@ func hashToken(token string) string {
 }
 
 // Register creates a user and returns a fresh session token.
-func (s *Store) Register(email, password string) (token, normalizedEmail string, err error) {
+// The first account created through setup becomes an admin; registration always creates users.
+func (s *Store) Register(email, password string) (*User, string, error) {
+	settings, err := s.Settings()
+	if err != nil {
+		return nil, "", err
+	}
+	if !settings.AllowRegistration {
+		return nil, "", ErrRegistrationClosed
+	}
 	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
 	if utf8.RuneCountInString(password) < 8 {
-		return "", "", ErrWeakPassword
+		return nil, "", ErrWeakPassword
 	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
 	id, err := randomHex(16)
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	if _, err := s.db.Exec(
-		`INSERT INTO users (id, email, password_hash, seq, created_at) VALUES (?, ?, ?, 0, ?)`,
-		id, email, string(passwordHash), nowMillis(),
+	createdAt := nowMillis()
+
+	// 初始化之前禁止注册，避免出现“有用户但没有管理员”的实例。
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var existing int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&existing); err != nil {
+		return nil, "", err
+	}
+	if existing == 0 {
+		return nil, "", ErrSetupRequired
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO users (id, email, password_hash, role, disabled, display_name, seq, created_at)
+		 VALUES (?, ?, ?, ?, 0, '', 0, ?)`,
+		id, email, string(passwordHash), RoleUser, createdAt,
 	); err != nil {
 		if isUniqueViolation(err) {
-			return "", "", ErrEmailTaken
+			return nil, "", ErrEmailTaken
 		}
-		return "", "", err
+		return nil, "", err
 	}
-	token, err = s.createSession(id)
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	token, err := s.createSession(id, "", "")
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	return token, email, nil
+	return &User{ID: id, Email: email, Role: RoleUser, CreatedAt: createdAt}, token, nil
 }
 
 // Login verifies credentials and returns a fresh session token.
-func (s *Store) Login(email, password string) (token, normalizedEmail string, err error) {
+func (s *Store) Login(email, password, userAgent, ip string) (*User, string, error) {
 	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
-		return "", "", ErrInvalidCredentials
+		return nil, "", ErrInvalidCredentials
 	}
-	var id, passwordHash string
-	err = s.db.QueryRow(`SELECT id, password_hash FROM users WHERE email = ?`, email).Scan(&id, &passwordHash)
+	var (
+		id           string
+		passwordHash string
+		role         string
+		displayName  string
+		disabled     int
+		createdAt    int64
+	)
+	err := s.db.QueryRow(
+		`SELECT id, password_hash, role, display_name, disabled, created_at FROM users WHERE email = ?`,
+		email,
+	).Scan(&id, &passwordHash, &role, &displayName, &disabled, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", ErrInvalidCredentials
+		return nil, "", ErrInvalidCredentials
 	}
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
 	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
-		return "", "", ErrInvalidCredentials
+		return nil, "", ErrInvalidCredentials
 	}
-	token, err = s.createSession(id)
+	if disabled != 0 {
+		return nil, "", ErrAccountDisabled
+	}
+	token, err := s.createSession(id, userAgent, ip)
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	return token, email, nil
+	return &User{
+		ID: id, Email: email, Role: role, DisplayName: displayName,
+		Disabled: false, CreatedAt: createdAt,
+	}, token, nil
 }
 
-func (s *Store) createSession(userID string) (string, error) {
+func (s *Store) createSession(userID, userAgent, ip string) (string, error) {
 	token, err := randomHex(32)
 	if err != nil {
 		return "", err
 	}
-	expiresAt := time.Now().Add(sessionTTL).UnixMilli()
+	settings, err := s.Settings()
+	if err != nil {
+		return "", err
+	}
+	days := settings.SessionDays
+	if days < 1 || days > 365 {
+		days = 30
+	}
+	now := nowMillis()
+	expiresAt := now + int64(days)*24*60*60*1000
 	if _, err := s.db.Exec(
-		`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
-		hashToken(token), userID, expiresAt,
+		`INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, user_agent, ip)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(token), userID, now, now, expiresAt, truncate(userAgent, 256), truncate(ip, 64),
 	); err != nil {
 		return "", err
 	}
 	return token, nil
 }
 
-// Authenticate resolves a bearer token to a user id.
-func (s *Store) Authenticate(token string) (string, error) {
+// Authenticate resolves a bearer token to an active user.
+func (s *Store) Authenticate(token string) (*User, error) {
 	if token == "" {
-		return "", ErrUnauthorized
+		return nil, ErrUnauthorized
 	}
-	var userID string
-	var expiresAt int64
+	var (
+		user      User
+		expiresAt int64
+		disabled  int
+		tokenHash = hashToken(token)
+	)
 	err := s.db.QueryRow(
-		`SELECT user_id, expires_at FROM sessions WHERE token_hash = ?`, hashToken(token),
-	).Scan(&userID, &expiresAt)
+		`SELECT u.id, u.email, u.role, u.display_name, u.disabled, u.created_at, s.expires_at
+		 FROM sessions s JOIN users u ON u.id = s.user_id
+		 WHERE s.token_hash = ?`, tokenHash,
+	).Scan(&user.ID, &user.Email, &user.Role, &user.DisplayName, &disabled, &user.CreatedAt, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrUnauthorized
+		return nil, ErrUnauthorized
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if expiresAt <= nowMillis() {
-		if _, delErr := s.db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(token)); delErr != nil {
-			return "", delErr
+		if _, delErr := s.db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, tokenHash); delErr != nil {
+			return nil, delErr
 		}
-		return "", ErrUnauthorized
+		return nil, ErrUnauthorized
 	}
-	return userID, nil
+	if disabled != 0 {
+		return nil, ErrAccountDisabled
+	}
+	user.Disabled = disabled != 0
+	// 顺手刷新 last_seen_at，便于会话列表展示；失败不影响鉴权结果。
+	_, _ = s.db.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowMillis(), tokenHash)
+	return &user, nil
 }
 
 // Sync applies the client changes and returns the delta since req.Cursor.

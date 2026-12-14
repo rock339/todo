@@ -5,6 +5,15 @@ import { syncStatusText } from '../syncStatus';
 import type { SyncStatus } from '../useSync';
 import type { SyncSession } from '../sync';
 import {
+  changePassword,
+  formatDateTime,
+  listSessions,
+  requestPasswordReset,
+  revokeOtherSessions,
+  revokeSession,
+  type SessionInfo,
+} from '../api';
+import {
   CloseIcon,
   CloudIcon,
   DownloadIcon,
@@ -76,6 +85,7 @@ export function SyncPanel({
   const [importPreview, setImportPreview] = useState<BackupData | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importedSummary, setImportedSummary] = useState<string | null>(null);
+  const [forgotMessage, setForgotMessage] = useState<string | null>(null);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -112,6 +122,20 @@ export function SyncPanel({
       setImportPreview(parseBackup(text));
     } catch (err) {
       setImportError(err instanceof Error ? err.message : '导入失败');
+    }
+  };
+
+  const handleForgot = async () => {
+    setForgotMessage(null);
+    if (!email.trim()) {
+      setForgotMessage('请先填写邮箱');
+      return;
+    }
+    try {
+      await requestPasswordReset(email.trim());
+      setForgotMessage('如果该邮箱已注册，申请已提交给管理员，请等待管理员发放临时密码。');
+    } catch (err) {
+      setForgotMessage(err instanceof Error ? err.message : '提交失败，请稍后重试');
     }
   };
 
@@ -210,6 +234,11 @@ export function SyncPanel({
                     ? '本地修改会自动同步；离线写入 localStorage，恢复网络后补传。'
                     : '当前离线，修改会先保存在本地，联网后自动同步。'}
                 </p>
+                {session.role === 'admin' && (
+                  <a className="ds-button ds-button-secondary" href="/admin">
+                    管理后台
+                  </a>
+                )}
               </div>
             ) : (
               <form className="auth-form" onSubmit={handleAuthSubmit}>
@@ -277,12 +306,33 @@ export function SyncPanel({
                 >
                   {authBusy ? '请稍候…' : mode === 'login' ? '登录' : '创建账号'}
                 </button>
+                {mode === 'login' && (
+                  <button
+                    type="button"
+                    className="auth-forgot"
+                    onClick={() => void handleForgot()}
+                  >
+                    忘记密码？
+                  </button>
+                )}
+                {forgotMessage && (
+                  <p className="sync-note" role="status">
+                    {forgotMessage}
+                  </p>
+                )}
                 <p className="sync-note">
                   登录后本地未同步的修改会合并到该账号；离线期间仍可继续使用。
                 </p>
               </form>
             )}
           </section>
+
+          {session && (
+            <>
+              <SessionsSection token={session.token} />
+              <SecuritySection token={session.token} />
+            </>
+          )}
 
           <section className="sync-section">
             <div className="sync-section-head">
@@ -362,5 +412,213 @@ export function SyncPanel({
         </div>
       </div>
     </div>
+  );
+}
+
+function deviceLabel(userAgent: string): string {
+  const ua = userAgent.toLowerCase();
+  if (!ua) return '未知设备';
+  if (ua.includes('iphone')) return 'iPhone';
+  if (ua.includes('ipad')) return 'iPad';
+  if (ua.includes('android')) return 'Android';
+  if (ua.includes('mac os') || ua.includes('macintosh')) return 'Mac';
+  if (ua.includes('windows')) return 'Windows';
+  if (ua.includes('linux')) return 'Linux';
+  return '浏览器';
+}
+
+/** 登录设备列表：展示 IP / 最近活跃时间，并支持吊销单个或全部其他会话。 */
+function SessionsSection({ token }: { token: string }) {
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    try {
+      const result = await listSessions(token);
+      setSessions(result.sessions);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载登录设备失败');
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    listSessions(token)
+      .then((result) => {
+        if (active) setSessions(result.sessions);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : '加载登录设备失败');
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  const revoke = async (sessionId: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await revokeSession(token, sessionId);
+      setNotice('该设备已退出登录');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '吊销失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeOthers = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await revokeOtherSessions(token);
+      setNotice(`已退出 ${result.revoked} 个其他设备`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="sync-section">
+      <div className="sync-section-head">
+        <CloudIcon />
+        <h3>登录设备</h3>
+      </div>
+      <p className="sync-note">
+        每个会话对应一次登录。吊销后该设备的 Token 立即失效，需要重新登录。
+      </p>
+      {error && (
+        <p className="sync-error" role="alert">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p className="sync-success" role="status">
+          {notice}
+        </p>
+      )}
+      <ul className="session-list">
+        {sessions.map((item) => (
+          <li key={item.id} className="session-item">
+            <div className="session-main">
+              <span className="session-device">
+                {deviceLabel(item.userAgent)}
+                {item.current && <span className="session-current">当前设备</span>}
+              </span>
+              <span className="session-meta ds-num">
+                {item.ip || '未知 IP'} · 最近活跃 {formatDateTime(item.lastSeenAt)}
+              </span>
+            </div>
+            {!item.current && (
+              <button
+                type="button"
+                className="ds-button ds-button-secondary"
+                disabled={busy}
+                onClick={() => void revoke(item.id)}
+              >
+                吊销
+              </button>
+            )}
+          </li>
+        ))}
+        {sessions.length === 0 && <li className="admin-empty">暂无活跃会话</li>}
+      </ul>
+      <button
+        type="button"
+        className="ds-button ds-button-secondary"
+        disabled={busy || sessions.filter((item) => !item.current).length === 0}
+        onClick={() => void revokeOthers()}
+      >
+        退出其他设备
+      </button>
+    </section>
+  );
+}
+
+/** 修改密码：成功后服务端会吊销其他会话，当前会话保留。 */
+function SecuritySection({ token }: { token: string }) {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setError(null);
+    setNotice(null);
+    if (next.length < 8) {
+      setError('新密码至少 8 位');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await changePassword(token, current, next);
+      setNotice(`密码已更新，其他 ${result.revokedSessions} 个设备已退出`);
+      setCurrent('');
+      setNext('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '修改失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="sync-section">
+      <div className="sync-section-head">
+        <LogoutIcon />
+        <h3>修改密码</h3>
+      </div>
+      <form className="auth-form" onSubmit={submit}>
+        <label className="ds-field">
+          <span>当前密码</span>
+          <input
+            type="password"
+            autoComplete="current-password"
+            value={current}
+            required
+            onChange={(event) => setCurrent(event.target.value)}
+          />
+        </label>
+        <label className="ds-field">
+          <span>新密码</span>
+          <input
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            value={next}
+            required
+            placeholder="至少 8 位"
+            onChange={(event) => setNext(event.target.value)}
+          />
+        </label>
+        {error && (
+          <p className="sync-error" role="alert">
+            {error}
+          </p>
+        )}
+        {notice && (
+          <p className="sync-success" role="status">
+            {notice}
+          </p>
+        )}
+        <button type="submit" className="ds-button ds-button-primary" disabled={busy}>
+          {busy ? '提交中…' : '更新密码'}
+        </button>
+      </form>
+    </section>
   );
 }

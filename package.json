@@ -11,7 +11,9 @@
     "typecheck": "tsc -b",
     "test": "vitest run",
     "test:server": "cd server && go test ./...",
-    "serve": "cd server && go run ."
+    "serve": "cd server && go run .",
+    "build:binary": "bash scripts/build.sh",
+    "start": "bash scripts/start.sh"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -14,6 +14,15 @@ import (
 
 const t0 int64 = 1700000000000
 
+func decodeAPIError(t *testing.T, raw []byte) apiError {
+	t.Helper()
+	var body apiError
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode error body: %v (%s)", err, raw)
+	}
+	return body
+}
+
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	store, err := Open(filepath.Join(t.TempDir(), "todo.db"))
@@ -60,8 +69,33 @@ func doJSON(t *testing.T, method, url string, payload any, token string) (int, [
 	return res.StatusCode, raw
 }
 
+// ensureAdmin initializes the instance when it has no accounts.
+// 0.2.0 起初始化之前禁止自助注册，因此使用 registerUser 的测试需要先有一个管理员。
+func ensureAdmin(t *testing.T, base string) {
+	t.Helper()
+	status, raw := doJSON(t, http.MethodGet, base+"/api/setup/status", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("setup status = %d body=%s", status, raw)
+	}
+	var state struct {
+		NeedsSetup bool `json:"needsSetup"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("decode setup status: %v", err)
+	}
+	if !state.NeedsSetup {
+		return
+	}
+	status, raw = doJSON(t, http.MethodPost, base+"/api/setup/init",
+		map[string]string{"email": "root@example.com", "password": "password123"}, "")
+	if status != http.StatusCreated && status != http.StatusConflict {
+		t.Fatalf("bootstrap admin status = %d body=%s", status, raw)
+	}
+}
+
 func registerUser(t *testing.T, base, email, password string) string {
 	t.Helper()
+	ensureAdmin(t, base)
 	status, raw := doJSON(t, http.MethodPost, base+"/api/auth/register",
 		map[string]string{"email": email, "password": password}, "")
 	if status != http.StatusOK {
@@ -104,6 +138,7 @@ func mustSync(t *testing.T, base, token string, req SyncRequest) SyncResponse {
 func TestAuthFlowAndUnauthorized(t *testing.T) {
 	srv := newTestServer(t)
 	base := srv.URL
+	ensureAdmin(t, base)
 
 	status, raw := doJSON(t, http.MethodPost, base+"/api/auth/register",
 		map[string]string{"email": "  Alice@Example.COM ", "password": "password123"}, "")
@@ -145,8 +180,8 @@ func TestAuthFlowAndUnauthorized(t *testing.T) {
 	if status != http.StatusUnauthorized {
 		t.Fatalf("wrong password status = %d, want 401", status)
 	}
-	if got := strings.TrimSpace(string(raw)); got != `{"error":"unauthorized"}` {
-		t.Fatalf("401 body = %s", got)
+	if got := decodeAPIError(t, raw); got.Error != "unauthorized" || got.Code != "UNAUTHORIZED" {
+		t.Fatalf("401 body = %s", raw)
 	}
 
 	// Successful login issues a new token.
@@ -173,8 +208,8 @@ func TestAuthFlowAndUnauthorized(t *testing.T) {
 		if status != http.StatusUnauthorized {
 			t.Fatalf("sync with token %q status = %d, want 401", token, status)
 		}
-		if got := strings.TrimSpace(string(raw)); got != `{"error":"unauthorized"}` {
-			t.Fatalf("401 body = %s", got)
+		if got := decodeAPIError(t, raw); got.Error != "unauthorized" || got.Code != "UNAUTHORIZED" {
+			t.Fatalf("401 body = %s", raw)
 		}
 	}
 

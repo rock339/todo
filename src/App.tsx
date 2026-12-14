@@ -174,7 +174,7 @@ function splitTasks(input: TodoTask[]) {
   };
 }
 
-export default function App() {
+export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) {
   const {
     state,
     storageError,
@@ -507,6 +507,8 @@ export default function App() {
         syncStatus={sync.status}
         syncEmail={sync.session?.email ?? null}
         pendingCount={sync.pendingCount}
+        brandName={siteName}
+        isAdmin={sync.session?.role === 'admin'}
         onOpenSync={() => setSyncPanelOpen(true)}
         open={sidebarOpen}
         creating={creatingList}

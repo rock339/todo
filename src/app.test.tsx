@@ -67,6 +67,12 @@ function mockApi(overrides: { sync?: () => Response } = {}) {
     if (url.includes('/api/sync')) {
       return overrides.sync ? overrides.sync() : jsonResponse({ cursor: 0, lists: [], tasks: [], tombstones: [] });
     }
+    if (url.includes('/api/sessions')) {
+      return jsonResponse({ sessions: [], total: 0 });
+    }
+    if (url.includes('/api/setup/status')) {
+      return jsonResponse({ needsSetup: false, siteName: 'To Do', allowRegistration: true });
+    }
     throw new Error(`unexpected fetch: ${url}`);
   });
   vi.stubGlobal('fetch', fetchMock);

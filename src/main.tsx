@@ -1,11 +1,15 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App';
+import { AdminApp } from './admin/AdminApp';
+import { Root } from './Root';
 import './styles.css';
+
+const path = window.location.pathname.replace(/\/+$/, '');
+const isAdminRoute = path === '/admin' || path.startsWith('/admin/');
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {isAdminRoute ? <AdminApp /> : <Root />}
   </React.StrictMode>,
 );
 

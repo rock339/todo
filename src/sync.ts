@@ -22,6 +22,7 @@ export type SyncResult = {
 export type SyncSession = {
   token: string;
   email: string;
+  role?: 'admin' | 'user';
   cursor: number;
   lastSyncAt: number | null;
 };
@@ -82,29 +83,31 @@ async function postJson<T>(
 export async function loginApi(
   email: string,
   password: string,
-): Promise<{ token: string; email: string }> {
-  const data = await postJson<{ token?: unknown; email?: unknown }>('/auth/login', {
+): Promise<{ token: string; email: string; role?: 'admin' | 'user' }> {
+  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown }>('/auth/login', {
     email,
     password,
   });
   if (typeof data?.token !== 'string' || typeof data?.email !== 'string') {
     throw new SyncError(0, '登录响应格式不正确');
   }
-  return { token: data.token, email: data.email };
+  const role = data.role === 'admin' || data.role === 'user' ? data.role : undefined;
+  return { token: data.token, email: data.email, role };
 }
 
 export async function registerApi(
   email: string,
   password: string,
-): Promise<{ token: string; email: string }> {
-  const data = await postJson<{ token?: unknown; email?: unknown }>(
+): Promise<{ token: string; email: string; role?: 'admin' | 'user' }> {
+  const data = await postJson<{ token?: unknown; email?: unknown; role?: unknown }>(
     '/auth/register',
     { email, password },
   );
   if (typeof data?.token !== 'string' || typeof data?.email !== 'string') {
     throw new SyncError(0, '注册响应格式不正确');
   }
-  return { token: data.token, email: data.email };
+  const role = data.role === 'admin' || data.role === 'user' ? data.role : undefined;
+  return { token: data.token, email: data.email, role };
 }
 
 export function collectChanges(state: TodoState): {
@@ -203,6 +206,10 @@ export function loadSyncSession(): SyncSession | null {
     return {
       token: parsed.token,
       email: parsed.email,
+      role:
+        parsed.role === 'admin' || parsed.role === 'user'
+          ? parsed.role
+          : undefined,
       cursor: Math.max(0, Math.floor(parsed.cursor)),
       lastSyncAt:
         typeof parsed.lastSyncAt === 'number' ? parsed.lastSyncAt : null,

@@ -13,6 +13,8 @@ type SidebarProps = {
   syncStatus: SyncStatus;
   syncEmail: string | null;
   pendingCount: number;
+  brandName?: string;
+  isAdmin?: boolean;
   onOpenSync: () => void;
   open: boolean;
   creating: boolean;
@@ -33,6 +35,8 @@ export function Sidebar({
   syncStatus,
   syncEmail,
   pendingCount,
+  brandName = 'To Do',
+  isAdmin = false,
   onOpenSync,
   open,
   creating,
@@ -81,7 +85,7 @@ export function Sidebar({
             />
           </svg>
         </div>
-        <span className="brand-name">To Do</span>
+        <span className="brand-name">{brandName}</span>
         <button className="icon-button sidebar-close" type="button" onClick={onClose} aria-label="关闭清单导航">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path
@@ -238,6 +242,12 @@ export function Sidebar({
           </span>
           <CloudIcon className="sync-entry-cloud" />
         </button>
+
+        {isAdmin && (
+          <a className="sidebar-admin-link" href="/admin">
+            管理后台
+          </a>
+        )}
 
         {creating ? (
           <form

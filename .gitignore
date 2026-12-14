@@ -9,6 +9,12 @@ coverage/
 *.db-shm
 *.db-wal
 
+# 单二进制与内嵌前端产物
+bin/
+server/webdist/
+server/todosync
+data/
+
 # 日志与临时文件
 *.log
 logs/

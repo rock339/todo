@@ -17,6 +17,7 @@ import {
   SyncError,
   type SyncSession,
 } from './sync';
+import { logout as logoutRequest } from './api';
 
 export type SyncStatus =
   | 'signed-out'
@@ -138,6 +139,7 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
         const next: SyncSession = {
           token: auth.token,
           email: auth.email,
+          role: auth.role,
           cursor: 0,
           lastSyncAt: null,
         };
@@ -166,6 +168,12 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   );
 
   const logout = useCallback(() => {
+    const current = sessionRef.current;
+    if (current?.token) {
+      void logoutRequest(current.token).catch(() => {
+        // 服务端不可达时仍然清理本地会话，避免残留登录态
+      });
+    }
     clearSyncSession();
     sessionRef.current = null;
     setSession(null);

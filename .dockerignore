@@ -1,0 +1,12 @@
+node_modules
+dist
+bin
+.git
+.gitignore
+clients
+coverage
+data
+server/webdist
+*.db
+*.db-shm
+*.db-wal
