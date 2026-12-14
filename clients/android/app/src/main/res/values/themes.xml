@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      启动主题只负责窗口底色与状态栏，界面内的颜色全部来自 Compose 的 DS 设计变量。
+      这里的色值与 src/styles.css 的 --ds-color-bg-base / --ds-color-surface 保持一致。
+    -->
+    <style name="Theme.TodoMobile" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ds_color_bg_base</item>
+        <item name="android:statusBarColor">@color/ds_color_bg_base</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/ds_color_surface</item>
+    </style>
+</resources>
