@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 
-const STORAGE_KEY = 'microsoft-todo-web:v4';
+const STORAGE_KEY = 'microsoft-todo-web:v4:account:me%40example.com';
 const SESSION_KEY = 'microsoft-todo-web:sync-session:v1';
 
 function jsonResponse(body: unknown, status = 200): Response {

@@ -50,7 +50,17 @@ function authErrorMessage(error: unknown, mode: 'login' | 'register'): string {
   return mode === 'login' ? '登录失败，请稍后重试' : '注册失败，请稍后重试';
 }
 
-export function useSync(state: TodoState, actions: SyncStoreActions) {
+function normalizeAccountEmail(email?: string | null): string | null {
+  const normalized = email?.trim().toLowerCase();
+  return normalized || null;
+}
+
+export function useSync(
+  state: TodoState,
+  actions: SyncStoreActions,
+  storageReady = true,
+  storageAccountEmail?: string | null,
+) {
   const [session, setSession] = useState<SyncSession | null>(() => loadSyncSession());
   const [online, setOnline] = useState(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine,
@@ -62,11 +72,16 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const sessionRef = useRef(session);
   const stateRef = useRef(state);
   const actionsRef = useRef(actions);
+  const storageAccountRef = useRef(storageAccountEmail);
   const inFlight = useRef(false);
 
   useEffect(() => {
     sessionRef.current = session;
   }, [session]);
+
+  useEffect(() => {
+    storageAccountRef.current = storageAccountEmail;
+  }, [storageAccountEmail]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -90,7 +105,19 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const syncNow = useCallback(async () => {
     const start = sessionRef.current;
     if (!start || typeof navigator === 'undefined' || !navigator.onLine) return;
-    if (inFlight.current) return;
+    if (!storageReady || inFlight.current) return;
+
+    const identity = normalizeAccountEmail(start.email);
+    const isCurrent = () => {
+      const current = sessionRef.current;
+      return (
+        current?.token === start.token &&
+        normalizeAccountEmail(current.email) === identity &&
+        normalizeAccountEmail(storageAccountRef.current) === identity
+      );
+    };
+    // 会话已切换但 App 还没完成存档装载时，绝不能拿上一账号的 state 发包。
+    if (!isCurrent()) return;
 
     inFlight.current = true;
     setSyncing(true);
@@ -100,9 +127,10 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
       // 服务端对单次增量有上限，hasMore 为真时继续拉下一页，避免只同步了一半。
       let cursor = start.cursor;
       for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
+        if (!isCurrent()) return;
         const { changes, snapshot } = collectChanges(stateRef.current);
         const result = await requestSync({ ...start, cursor }, changes);
-        if (sessionRef.current?.token !== start.token) return;
+        if (!isCurrent()) return;
 
         actionsRef.current.applySyncSuccess(
           result.lists,
@@ -122,7 +150,7 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
         if (!result.hasMore) break;
       }
     } catch (err) {
-      if (sessionRef.current?.token !== start.token) return;
+      if (!isCurrent()) return;
       if (err instanceof SyncError && err.status === 401) {
         clearSyncSession();
         sessionRef.current = null;
@@ -135,7 +163,7 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
       inFlight.current = false;
       setSyncing(false);
     }
-  }, []);
+  }, [storageReady]);
 
   const authenticate = useCallback(
     async (mode: 'login' | 'register', email: string, password: string) => {

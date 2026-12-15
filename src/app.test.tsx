@@ -7,7 +7,8 @@ import App from './App';
 import { createBackup } from './backup';
 import type { TodoList, TodoTask, TodoState } from './store';
 
-const STORAGE_KEY = 'microsoft-todo-web:v4';
+const STORAGE_KEY = 'microsoft-todo-web:v4:account:me%40example.com';
+const GUEST_STORAGE_KEY = 'microsoft-todo-web:v4';
 const SESSION_KEY = 'microsoft-todo-web:sync-session:v1';
 
 const list: TodoList = {
@@ -33,9 +34,12 @@ const task: TodoTask = {
   recurrence: null,
 };
 
-function seed(state: Partial<TodoState> = {}): void {
+function seed(state: Partial<TodoState> = {}, accountEmail?: string): void {
+  const key = accountEmail
+    ? `microsoft-todo-web:v4:account:${encodeURIComponent(accountEmail.toLowerCase())}`
+    : GUEST_STORAGE_KEY;
   localStorage.setItem(
-    STORAGE_KEY,
+    key,
     JSON.stringify({
       lists: [list],
       tasks: [task],
@@ -58,11 +62,15 @@ function mockApi(overrides: { sync?: () => Response } = {}) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     void init;
     const url = String(input);
-    if (url.includes('/api/auth/login')) {
-      return jsonResponse({ token: 'token-1', email: 'me@example.com' });
-    }
-    if (url.includes('/api/auth/register')) {
-      return jsonResponse({ token: 'token-1', email: 'me@example.com' });
+    if (url.includes('/api/auth/login') || url.includes('/api/auth/register')) {
+      let email = 'me@example.com';
+      try {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+        if (body.email) email = body.email.trim().toLowerCase();
+      } catch {
+        // 使用默认邮箱，由其他用例覆盖非法请求。
+      }
+      return jsonResponse({ token: `token-${email}`, email, role: 'user' });
     }
     if (url.includes('/api/sync')) {
       return overrides.sync ? overrides.sync() : jsonResponse({ cursor: 0, lists: [], tasks: [], tombstones: [] });
@@ -109,7 +117,7 @@ describe('Web 主链路', () => {
 
   it('登录成功后展示账号并把会话写入 localStorage', async () => {
     const fetchMock = mockApi();
-    seed();
+    seed({}, 'me@example.com');
     render(<App />);
     const user = userEvent.setup();
 
@@ -128,7 +136,7 @@ describe('Web 主链路', () => {
       token: string;
       email: string;
     } | null;
-    expect(saved?.token).toBe('token-1');
+    expect(saved?.token).toBe('token-me@example.com');
     expect(saved?.email).toBe('me@example.com');
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/auth/login',
@@ -154,9 +162,113 @@ describe('Web 主链路', () => {
     expect(localStorage.getItem(SESSION_KEY)).toBeNull();
   });
 
+  it('登录新账号时不继承游客清单，退出后游客数据仍独立保留', async () => {
+    mockApi();
+    seed(); // 游客空间里有「工作 / 写周报」
+    render(<App />);
+    const user = userEvent.setup();
+
+    expect(screen.getByText('写周报')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '打开同步与备份' }));
+    await user.type(screen.getByPlaceholderText('you@example.com'), 'new@example.com');
+    await user.type(screen.getByPlaceholderText('至少 8 位'), '12345678');
+    await user.click(screen.getByRole('button', { name: '登录' }));
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('dialog')).getByText('new@example.com')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('写周报')).not.toBeInTheDocument();
+    });
+
+    const accountKey = 'microsoft-todo-web:v4:account:new%40example.com';
+    await waitFor(() => {
+      expect(JSON.parse(localStorage.getItem(accountKey) ?? '{}').lists).toEqual([]);
+    });
+    // 游客原始数据没有被覆盖，也没有被标记为新账号待同步。
+    const guest = JSON.parse(localStorage.getItem(GUEST_STORAGE_KEY) ?? '{}') as TodoState;
+    expect(guest.tasks.some((item) => item.title === '写周报')).toBe(true);
+    expect(Object.keys(guest.pending)).toHaveLength(0);
+
+    await user.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(localStorage.getItem(SESSION_KEY)).toBeNull());
+    const listNav = screen.getByRole('navigation', { name: '清单' });
+    await user.click(await within(listNav).findByRole('button', { name: '工作' }));
+    expect(await screen.findByText('写周报')).toBeInTheDocument();
+  });
+
+  it('从有未同步修改的 A 切换到 B 时，不会把 A 的 pending 带给 B', async () => {
+    const fetchMock = mockApi();
+    seed(
+      {
+        pending: { 'task:task_a': 1 },
+        changeSeq: 1,
+      },
+      'a@example.com',
+    );
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ token: 'token-a', email: 'a@example.com', cursor: 0, lastSyncAt: null }),
+    );
+    render(<App />);
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole('button', { name: '打开同步与备份' }));
+    await user.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(localStorage.getItem(SESSION_KEY)).toBeNull());
+
+    // 游客空间为空，避免与账号数据混淆。
+    localStorage.setItem(
+      GUEST_STORAGE_KEY,
+      JSON.stringify({ lists: [], tasks: [], tombstones: [], pending: {}, changeSeq: 0 }),
+    );
+    await user.click(screen.getByRole('button', { name: '打开同步与备份' }));
+    await user.type(screen.getByPlaceholderText('you@example.com'), 'b@example.com');
+    await user.type(screen.getByPlaceholderText('至少 8 位'), '12345678');
+    await user.click(screen.getByRole('button', { name: '登录' }));
+
+    await waitFor(() => {
+      expect(within(screen.getByRole('dialog')).getByText('b@example.com')).toBeInTheDocument();
+    });
+    const syncCalls = fetchMock.mock.calls.filter(([input]) => String(input).includes('/api/sync'));
+    for (const [, init] of syncCalls) {
+      const body = JSON.parse(String(init?.body)) as {
+        changes: { lists: unknown[]; tasks: TodoTask[]; tombstones: unknown[] };
+      };
+      expect(body.changes.tasks.some((item) => item.id === 'task_a')).toBe(false);
+      expect(body.changes.lists).toHaveLength(0);
+    }
+  });
+
+  it('老登录用户升级后从旧全局档承接一次数据', async () => {
+    mockApi();
+    seed(); // 旧版本只有全局键
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ token: 'token-old', email: 'old@example.com', cursor: 7, lastSyncAt: null }),
+    );
+    render(<App />);
+
+    const listNav = await screen.findByRole('navigation', { name: '清单' });
+    await userEvent.setup().click(within(listNav).getByRole('button', { name: '工作' }));
+    expect(await screen.findByText('写周报')).toBeInTheDocument();
+
+    const accountKey = 'microsoft-todo-web:v4:account:old%40example.com';
+    await waitFor(() => {
+      const saved = JSON.parse(localStorage.getItem(accountKey) ?? '{}') as TodoState;
+      expect(saved.tasks.some((item) => item.id === 'task_a')).toBe(true);
+      expect(Object.keys(saved.pending)).toContain('task:task_a');
+    });
+  });
+
   it('创建清单后出现在清单导航中', async () => {
     mockApi();
-    seed();
+    seed({}, 'me@example.com');
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ token: 'token-1', email: 'me@example.com', cursor: 0, lastSyncAt: null }),
+    );
     render(<App />);
     const user = userEvent.setup();
 
@@ -173,7 +285,11 @@ describe('Web 主链路', () => {
 
   it('点击任务圆圈完成任务并进入待同步队列', async () => {
     mockApi();
-    seed();
+    seed({}, 'me@example.com');
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ token: 'token-1', email: 'me@example.com', cursor: 0, lastSyncAt: null }),
+    );
     render(<App />);
     const user = userEvent.setup();
 
@@ -198,7 +314,11 @@ describe('Web 主链路', () => {
       .spyOn(HTMLAnchorElement.prototype, 'click')
       .mockImplementation(() => {});
 
-    seed();
+    seed({}, 'me@example.com');
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({ token: 'token-1', email: 'me@example.com', cursor: 0, lastSyncAt: null }),
+    );
     render(<App />);
     const user = userEvent.setup();
 
@@ -249,7 +369,7 @@ describe('Web 主链路', () => {
 
   it('离线写入后恢复在线自动补传', async () => {
     const fetchMock = mockApi();
-    seed();
+    seed({}, 'me@example.com');
     localStorage.setItem(
       SESSION_KEY,
       JSON.stringify({ token: 'token-1', email: 'me@example.com', cursor: 0, lastSyncAt: null }),

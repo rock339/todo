@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 )
 
@@ -487,6 +489,128 @@ func TestAdminPermissionsAndUserLifecycle(t *testing.T) {
 	if stats.Stats["users"] != 1 || stats.Stats["lists"] != 0 {
 		t.Fatalf("cascade delete left data: %+v", stats.Stats)
 	}
+}
+
+func TestLastAdminProtectionSequentialAndConcurrent(t *testing.T) {
+	t.Run("single admin cannot be demoted disabled or deleted", func(t *testing.T) {
+		store, err := Open(t.TempDir() + "/todo.db")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		admin, _, err := store.SetupAdmin("only@example.com", "password123", "test", "test", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		userRole := RoleUser
+		disabled := true
+		if _, err := store.UpdateUser(admin, admin.ID, nil, &userRole, nil); !errors.Is(err, ErrCannotModifySelf) {
+			t.Fatalf("self demote error = %v, want ErrCannotModifySelf", err)
+		}
+		// actor=nil 用于模拟另一个管理员发起的操作；单管理员时仍必须被最后管理员规则拦截。
+		if _, err := store.UpdateUser(nil, admin.ID, nil, &userRole, nil); !errors.Is(err, ErrLastAdmin) {
+			t.Fatalf("demote last admin error = %v, want ErrLastAdmin", err)
+		}
+		if _, err := store.UpdateUser(nil, admin.ID, &disabled, nil, nil); !errors.Is(err, ErrLastAdmin) {
+			t.Fatalf("disable last admin error = %v, want ErrLastAdmin", err)
+		}
+		if err := store.DeleteUser(nil, admin.ID); !errors.Is(err, ErrLastAdmin) {
+			t.Fatalf("delete last admin error = %v, want ErrLastAdmin", err)
+		}
+	})
+
+	tests := []struct {
+		name   string
+		action string
+	}{
+		{name: "concurrent demotions", action: "demote"},
+		{name: "concurrent disables", action: "disable"},
+		{name: "concurrent deletes", action: "delete"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := Open(t.TempDir() + "/todo.db")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			first, _, err := store.SetupAdmin("first@example.com", "password123", "test", "test", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondUser, _, err := store.Register("second@example.com", "password123")
+			if err != nil {
+				t.Fatal(err)
+			}
+			adminRole := RoleAdmin
+			if _, err := store.UpdateUser(first, secondUser.ID, nil, &adminRole, nil); err != nil {
+				t.Fatal(err)
+			}
+			second, err := store.UserByID(secondUser.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			errs := make(chan error, 2)
+			var wg sync.WaitGroup
+			for _, actor := range []*User{first, second} {
+				actor := actor
+				targetID := second.ID
+				if actor.ID == second.ID {
+					targetID = first.ID
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					switch tc.action {
+					case "demote":
+						userRole := RoleUser
+						_, err := store.UpdateUser(actor, targetID, nil, &userRole, nil)
+						errs <- err
+					case "disable":
+						disabled := true
+						_, err := store.UpdateUser(actor, targetID, &disabled, nil, nil)
+						errs <- err
+					case "delete":
+						errs <- store.DeleteUser(actor, targetID)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+
+			var successes, protected int
+			for err := range errs {
+				switch {
+				case err == nil:
+					successes++
+				case errors.Is(err, ErrLastAdmin):
+					protected++
+				default:
+					t.Fatalf("unexpected concurrent error: %v", err)
+				}
+			}
+			if successes != 1 || protected != 1 {
+				t.Fatalf("successes=%d protected=%d, want 1/1", successes, protected)
+			}
+			admins, err := store.countActiveAdminsForTest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if admins != 1 {
+				t.Fatalf("active admins = %d, want exactly 1", admins)
+			}
+		})
+	}
+}
+
+func (s *Store) countActiveAdminsForTest() (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0`).Scan(&count)
+	return count, err
 }
 
 func TestAdminSettingsAndRegistrationToggle(t *testing.T) {

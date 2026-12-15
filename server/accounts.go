@@ -567,13 +567,31 @@ func (s *Store) ListUsers(query string, limit, offset int) ([]User, int, error) 
 	return out, total, rows.Err()
 }
 
-func (s *Store) countAdmins() (int, error) {
-	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0`, RoleAdmin).Scan(&count)
-	return count, err
+// isLastActiveAdminTx reports whether targetID is currently the only enabled admin.
+// ErrNotFound means the target row disappeared before the write transaction ran.
+func isLastActiveAdminTx(tx *sql.Tx, targetID string) (bool, error) {
+	var value int
+	err := tx.QueryRow(
+		`SELECT CASE WHEN role = 'admin' AND disabled = 0 AND NOT EXISTS (
+			SELECT 1 FROM users AS other
+			WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+		) THEN 1 ELSE 0 END
+		FROM users WHERE id = ?`, targetID,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == 1, nil
 }
 
 // UpdateUser applies admin edits to one account.
+//
+// 最后管理员保护不使用“先 COUNT、再 UPDATE”：两个管理员并发操作时，都可能在
+// COUNT 阶段看到 2，然后先后降级/删除，最终没有启用管理员。这里把“仍有其他
+// 启用管理员”作为目标行 UPDATE 的条件，由 SQLite 的写事务串行化并判定影响行数。
 func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, displayName *string) (*User, error) {
 	target, err := s.UserByID(targetID)
 	if err != nil {
@@ -587,37 +605,91 @@ func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, d
 			return nil, ErrCannotModifySelf
 		}
 	}
-	if role != nil {
-		if *role != RoleAdmin && *role != RoleUser {
-			return nil, fmt.Errorf("角色只能是 admin 或 user")
-		}
-		if target.Role == RoleAdmin && *role == RoleUser {
-			admins, err := s.countAdmins()
-			if err != nil {
-				return nil, err
-			}
-			if admins <= 1 {
-				return nil, ErrLastAdmin
-			}
-		}
+	if role != nil && *role != RoleAdmin && *role != RoleUser {
+		return nil, fmt.Errorf("角色只能是 admin 或 user")
 	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
 	if disabled != nil {
-		if _, err := tx.Exec(`UPDATE users SET disabled = ? WHERE id = ?`, boolInt(*disabled), targetID); err != nil {
-			return nil, err
-		}
 		if *disabled {
+			// 只有“当前是启用管理员且准备停用”才需要最后管理员保护。
+			// EXISTS 在同一写事务内求值；若另一个事务已降级/停用其他管理员，
+			// 本次 UPDATE 影响 0 行，整个事务回滚。
+			result, err := tx.Exec(
+				`UPDATE users SET disabled = 1
+				 WHERE id = ?
+				   AND NOT (
+				     role = 'admin' AND disabled = 0
+				     AND NOT EXISTS (
+				       SELECT 1 FROM users AS other
+				       WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+				     )
+				   )`,
+				targetID,
+			)
+			if err != nil {
+				return nil, err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if affected == 0 {
+				// 目标本来就不是启用管理员时，重复停用应保持幂等；
+				// 只有“它仍是最后一个启用管理员”才是保护冲突。
+				last, err := isLastActiveAdminTx(tx, targetID)
+				if err != nil {
+					return nil, err
+				}
+				if last {
+					return nil, ErrLastAdmin
+				}
+			}
 			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, targetID); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE users SET disabled = 0 WHERE id = ?`, targetID); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if role != nil {
-		if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, targetID); err != nil {
+		if *role == RoleUser {
+			result, err := tx.Exec(
+				`UPDATE users SET role = 'user'
+				 WHERE id = ?
+				   AND NOT (
+				     role = 'admin' AND disabled = 0
+				     AND NOT EXISTS (
+				       SELECT 1 FROM users AS other
+				       WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+				     )
+				   )`,
+				targetID,
+			)
+			if err != nil {
+				return nil, err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if affected == 0 {
+				last, err := isLastActiveAdminTx(tx, targetID)
+				if err != nil {
+					return nil, err
+				}
+				if last {
+					return nil, ErrLastAdmin
+				}
+			}
+		} else if _, err := tx.Exec(`UPDATE users SET role = 'admin' WHERE id = ?`, targetID); err != nil {
 			return nil, err
 		}
 	}
@@ -642,27 +714,47 @@ func (s *Store) DeleteUser(actor *User, targetID string) error {
 	if actor != nil && target.ID == actor.ID {
 		return ErrCannotModifySelf
 	}
-	if target.Role == RoleAdmin {
-		admins, err := s.countAdmins()
-		if err != nil {
-			return err
-		}
-		if admins <= 1 {
-			return ErrLastAdmin
-		}
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// 先在同一写事务里删除目标行；若它是最后一个启用管理员，条件不匹配，
+	// 整个删除（包括关联数据）随事务回滚。
+	result, err := tx.Exec(
+		`DELETE FROM users
+		 WHERE id = ?
+		   AND NOT (
+		     role = 'admin' AND disabled = 0
+		     AND NOT EXISTS (
+		       SELECT 1 FROM users AS other
+		       WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+		     )
+		   )`,
+		targetID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		last, err := isLastActiveAdminTx(tx, targetID)
+		if err != nil {
+			return err
+		}
+		if !last {
+			return ErrNotFound
+		}
+		return ErrLastAdmin
+	}
 	for _, table := range []string{"lists", "tasks", "tombstones", "sync_batches", "sessions", "password_resets", "email_verifications"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, targetID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, targetID); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
