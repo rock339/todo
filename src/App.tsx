@@ -24,6 +24,7 @@ import type { Selection, SmartListId } from './smart';
 import type { Recurrence } from './recurrence';
 import type { BackupData } from './backup';
 import { useSync } from './useSync';
+import { loadSyncSession, type SyncSession } from './sync';
 
 function useTodayKey(): string {
   const [today, setToday] = useState(todayKey);
@@ -175,10 +176,16 @@ function splitTasks(input: TodoTask[]) {
 }
 
 export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) {
+  // 会话只决定存档命名空间；必须在任何同步调度之前确定，避免旧账号 pending 传到新账号。
+  const [initialSession] = useState<SyncSession | null>(() => loadSyncSession());
+  const [accountEmail, setAccountEmail] = useState<string | null>(
+    () => initialSession?.email ?? null,
+  );
   const {
     state,
     storageError,
     recoveredFromCorruption,
+    storageReady,
     addList,
     renameList,
     deleteList,
@@ -194,7 +201,7 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     clearMyDayBefore,
     applySyncSuccess,
     replaceAll,
-  } = useTodoStore();
+  } = useTodoStore(accountEmail, !!initialSession?.email);
   const { lists, tasks } = state;
   const today = useTodayKey();
   const now = useNow();
@@ -218,7 +225,21 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     );
   const [reminderAlert, setReminderAlert] = useState<ReminderAlert | null>(null);
 
-  const sync = useSync(state, { applySyncSuccess });
+  const sync = useSync(state, { applySyncSuccess }, storageReady, accountEmail);
+  const previousSessionEmail = useRef(sync.session?.email ?? null);
+
+  useEffect(() => {
+    const nextEmail = sync.session?.email ?? null;
+    if (previousSessionEmail.current === nextEmail) return;
+    previousSessionEmail.current = nextEmail;
+    setAccountEmail(nextEmail);
+    // 账号空间切换后，旧账号的选择、撤销与详情都不能作用于新空间。
+    setDeletedTask(null);
+    setDetailTaskId(null);
+    setReminderAlert(null);
+    setPendingDelete(null);
+    setSidebarOpen(false);
+  }, [sync.session?.email]);
 
   useEffect(() => {
     if (selection.kind === 'list' && !lists.some((list) => list.id === selection.id)) {
@@ -497,6 +518,17 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     setDeletedTask(null);
     setPendingDelete(null);
   };
+
+  if (!storageReady) {
+    return (
+      <div className="setup-page" role="status" aria-live="polite">
+        <div className="setup-card">
+          <span className="setup-eyebrow">To Do</span>
+          <h1>正在切换账号数据…</h1>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`app${sidebarOpen ? ' sidebar-open' : ''}`}>

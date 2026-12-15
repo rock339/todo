@@ -123,29 +123,33 @@ export function collectChanges(state: TodoState): {
   const tombstones = new Map<string, Tombstone>();
   const snapshot: PendingSnapshot[] = [];
 
+  // 先建索引，把每个 pending 键的线性查找从 O(n) 降到 O(1)；
+  // 任务量大且待同步项多时，这一段的差距是数量级的。
+  const listsById = new Map(state.lists.map((item) => [item.id, item]));
+  const tasksById = new Map(state.tasks.map((item) => [item.id, item]));
+  const tombstonesByKey = new Map(
+    state.tombstones.map((item) => [`${item.entity}:${item.id}`, item]),
+  );
+
   for (const [key, revision] of Object.entries(state.pending)) {
     snapshot.push({ key, revision });
     const separator = key.indexOf(':');
     const entity = key.slice(0, separator);
     const id = key.slice(separator + 1);
     if (entity === 'list') {
-      const list = state.lists.find((item) => item.id === id);
+      const list = listsById.get(id);
       if (list) {
         lists.set(id, list);
       } else {
-        const tombstone = state.tombstones.find(
-          (item) => item.entity === 'list' && item.id === id,
-        );
+        const tombstone = tombstonesByKey.get(key);
         if (tombstone) tombstones.set(key, tombstone);
       }
     } else if (entity === 'task') {
-      const task = state.tasks.find((item) => item.id === id);
+      const task = tasksById.get(id);
       if (task) {
         tasks.set(id, task);
       } else {
-        const tombstone = state.tombstones.find(
-          (item) => item.entity === 'task' && item.id === id,
-        );
+        const tombstone = tombstonesByKey.get(key);
         if (tombstone) tombstones.set(key, tombstone);
       }
     }

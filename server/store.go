@@ -24,6 +24,7 @@ import (
 var (
 	ErrInvalidEmail       = errors.New("invalid email")
 	ErrWeakPassword       = errors.New("password must be at least 8 characters")
+	ErrPasswordTooLong    = errors.New("密码不能超过 72 字节（bcrypt 上限，中文约 24 个字符）")
 	ErrEmailTaken         = errors.New("email already registered")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrUnauthorized       = errors.New("unauthorized")
@@ -411,10 +412,7 @@ func (s *Store) Register(email, password string) (*User, string, error) {
 	if err := validateEmail(email); err != nil {
 		return nil, "", err
 	}
-	if utf8.RuneCountInString(password) < 8 {
-		return nil, "", ErrWeakPassword
-	}
-	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	passwordHash, err := hashPassword(password)
 	if err != nil {
 		return nil, "", err
 	}
@@ -462,6 +460,10 @@ func (s *Store) Register(email, password string) (*User, string, error) {
 func (s *Store) Login(email, password, userAgent, ip string) (*User, string, error) {
 	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
+		return nil, "", ErrInvalidCredentials
+	}
+	// bcrypt 只使用前 72 字节；这里显式拒绝超长输入，避免“前 72 字节相同即可登录”。
+	if len(password) > 72 {
 		return nil, "", ErrInvalidCredentials
 	}
 	var (

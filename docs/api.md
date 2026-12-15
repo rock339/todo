@@ -49,6 +49,7 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 | 400 | `INVALID_JSON` | 请求体不是合法 JSON |
 | 400 | `INVALID_EMAIL` | 邮箱格式非法 |
 | 400 | `WEAK_PASSWORD` | 密码不足 8 位 |
+| 400 | `PASSWORD_TOO_LONG` | 密码超过 72 字节（bcrypt 上限） |
 | 400 | `INVALID_PASSWORD` | 当前密码不正确 |
 | 400 | `INVALID_CURSOR` | 同步 cursor 为负 |
 | 403 | `EMAIL_NOT_VERIFIED` | 实例要求邮箱验证，但账号尚未验证（仅影响同步等业务接口） |

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { loadState, type TodoList, type TodoState, type TodoTask } from './store';
+import { loadState, todoStorageKey, type TodoList, type TodoState, type TodoTask } from './store';
 
 const STORAGE_KEY = 'microsoft-todo-web:v4';
 const CORRUPT_PREFIX = `${STORAGE_KEY}:corrupt:`;
@@ -66,5 +66,57 @@ describe('loadState 对损坏数据的处理', () => {
     expect(loaded.recoveredFromCorruption).toBe(false);
     expect(loaded.state.tasks).toHaveLength(1);
     expect(corruptKeys()).toHaveLength(0);
+  });
+});
+
+describe('账号存档命名空间', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('邮箱归一化后生成稳定且互不相同的键', () => {
+    expect(todoStorageKey(' Me@Example.COM ')).toBe(todoStorageKey('me@example.com'));
+    expect(todoStorageKey('a@example.com')).not.toBe(todoStorageKey('b@example.com'));
+    expect(todoStorageKey(null)).toBe(STORAGE_KEY);
+    expect(todoStorageKey('  ')).toBe(STORAGE_KEY);
+  });
+
+  it('账号没有本地数据时从空状态开始，不继承游客数据', () => {
+    const guest = makeState();
+    guest.lists = [{ ...guest.lists[0], name: '游客清单' }];
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(guest));
+
+    const loaded = loadState('new@example.com');
+    expect(loaded.storageKey).toContain('new%40example.com');
+    expect(loaded.state.lists).toEqual([]);
+    expect(loaded.state.tasks).toEqual([]);
+    expect(loaded.state.pending).toEqual({});
+  });
+
+  it('启动恢复老会话时可一次性承接旧全局档，普通账号读取不会承接', () => {
+    const legacy = makeState();
+    legacy.lists = [{ ...legacy.lists[0], name: '老登录用户的清单' }];
+    legacy.pending = {};
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(legacy));
+
+    expect(loadState('old@example.com').state.lists).toEqual([]);
+    const adopted = loadState('old@example.com', { adoptLegacyGlobal: true });
+    expect(adopted.state.lists[0].name).toBe('老登录用户的清单');
+    // 承接的数据要进入待同步队列，避免只留在本地。
+    expect(Object.keys(adopted.state.pending)).toContain('list:l1');
+    expect(Object.keys(adopted.state.pending)).toContain('task:t1');
+  });
+
+  it('不同账号读取各自的数据，互不影响', () => {
+    const first = makeState();
+    first.lists = [{ ...first.lists[0], name: 'A 的清单' }];
+    const second = makeState();
+    second.lists = [{ ...second.lists[0], name: 'B 的清单' }];
+    window.localStorage.setItem(todoStorageKey('a@example.com'), JSON.stringify(first));
+    window.localStorage.setItem(todoStorageKey('b@example.com'), JSON.stringify(second));
+
+    expect(loadState('a@example.com').state.lists[0].name).toBe('A 的清单');
+    expect(loadState('b@example.com').state.lists[0].name).toBe('B 的清单');
+    expect(loadState('c@example.com').state.lists).toEqual([]);
   });
 });

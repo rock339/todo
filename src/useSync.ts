@@ -27,8 +27,15 @@ export type SyncStatus =
   | 'pending'
   | 'synced';
 
-/** 单次 syncNow 最多翻多少页增量，防止服务端异常时无限循环。 */
+/** 单次 syncNow 最多翻多少页增量；超出后自动安排下一次继续拉取。 */
 const MAX_SYNC_PAGES = 20;
+
+const EMPTY_CHANGES = { lists: [], tasks: [], tombstones: [] };
+
+function normalizeAccountEmail(email?: string | null): string | null {
+  const normalized = email?.trim().toLowerCase();
+  return normalized || null;
+}
 
 type SyncStoreActions = {
   applySyncSuccess: (
@@ -50,7 +57,12 @@ function authErrorMessage(error: unknown, mode: 'login' | 'register'): string {
   return mode === 'login' ? '登录失败，请稍后重试' : '注册失败，请稍后重试';
 }
 
-export function useSync(state: TodoState, actions: SyncStoreActions) {
+export function useSync(
+  state: TodoState,
+  actions: SyncStoreActions,
+  storageReady = true,
+  storageAccountEmail?: string | null,
+) {
   const [session, setSession] = useState<SyncSession | null>(() => loadSyncSession());
   const [online, setOnline] = useState(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine,
@@ -62,11 +74,17 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const sessionRef = useRef(session);
   const stateRef = useRef(state);
   const actionsRef = useRef(actions);
+  const storageAccountRef = useRef(storageAccountEmail);
   const inFlight = useRef(false);
+  const [continueToken, setContinueToken] = useState(0);
 
   useEffect(() => {
     sessionRef.current = session;
   }, [session]);
+
+  useEffect(() => {
+    storageAccountRef.current = storageAccountEmail;
+  }, [storageAccountEmail]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -90,25 +108,38 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const syncNow = useCallback(async () => {
     const start = sessionRef.current;
     if (!start || typeof navigator === 'undefined' || !navigator.onLine) return;
-    if (inFlight.current) return;
+    if (!storageReady || inFlight.current) return;
+
+    const identity = normalizeAccountEmail(start.email);
+    const isCurrent = () =>
+      sessionRef.current?.token === start.token &&
+      normalizeAccountEmail(sessionRef.current?.email) === identity &&
+      normalizeAccountEmail(storageAccountRef.current) === identity;
+    // 会话已切换但存档还没装载完成时，绝不能拿上一账号的 state 发包。
+    if (!isCurrent()) return;
 
     inFlight.current = true;
     setSyncing(true);
     setError(null);
+    let hasMore = false;
 
     try {
-      // 服务端对单次增量有上限，hasMore 为真时继续拉下一页，避免只同步了一半。
+      // 本地变更只在第一页上传；后续页只拉增量，避免同一批修改被重复提交。
+      const { changes, snapshot } = collectChanges(stateRef.current);
       let cursor = start.cursor;
       for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
-        const { changes, snapshot } = collectChanges(stateRef.current);
-        const result = await requestSync({ ...start, cursor }, changes);
-        if (sessionRef.current?.token !== start.token) return;
+        const previousCursor = cursor;
+        const result = await requestSync(
+          { ...start, cursor },
+          page === 0 ? changes : EMPTY_CHANGES,
+        );
+        if (!isCurrent()) return;
 
         actionsRef.current.applySyncSuccess(
           result.lists,
           result.tasks,
           result.tombstones,
-          snapshot,
+          page === 0 ? snapshot : [],
         );
         cursor = result.cursor;
         const next: SyncSession = {
@@ -119,10 +150,16 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
         saveSyncSession(next);
         sessionRef.current = next;
         setSession(next);
-        if (!result.hasMore) break;
+        hasMore = result.hasMore;
+        if (!hasMore) break;
+        // 防御：游标没有推进时立即停止，避免服务端异常导致无限翻页。
+        if (cursor === previousCursor) {
+          hasMore = false;
+          break;
+        }
       }
     } catch (err) {
-      if (sessionRef.current?.token !== start.token) return;
+      if (!isCurrent()) return;
       if (err instanceof SyncError && err.status === 401) {
         clearSyncSession();
         sessionRef.current = null;
@@ -134,8 +171,19 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
     } finally {
       inFlight.current = false;
       setSyncing(false);
+      // 达到单次页预算但仍有增量时，自动再拉一轮，避免停在“已同步”。
+      if (hasMore) setContinueToken((value) => value + 1);
     }
-  }, []);
+  }, [storageReady]);
+
+  // 页预算用尽后继续拉取；inFlight 保证同一时刻只有一个同步请求。
+  useEffect(() => {
+    if (continueToken === 0) return;
+    const timer = window.setTimeout(() => {
+      void syncNow();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [continueToken, syncNow]);
 
   const authenticate = useCallback(
     async (mode: 'login' | 'register', email: string, password: string) => {

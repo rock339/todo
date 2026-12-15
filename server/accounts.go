@@ -116,6 +116,11 @@ func hashPassword(password string) (string, error) {
 	if utf8.RuneCountInString(password) < 8 {
 		return "", ErrWeakPassword
 	}
+	// bcrypt 只接受最长 72 字节；超过时 GenerateFromPassword 会报错，
+	// 若不在这里拦截就会变成 500（中文 24 个字符即达上限）。
+	if len(password) > 72 {
+		return "", ErrPasswordTooLong
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -326,6 +331,10 @@ func (s *Store) ChangePassword(userID, currentPassword, newPassword string) erro
 		return err
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(currentPassword)) != nil {
+		return ErrInvalidPassword
+	}
+	// 与登录一致：超过 72 字节的输入在 bcrypt 里会被截断，必须显式拒绝。
+	if len(currentPassword) > 72 {
 		return ErrInvalidPassword
 	}
 	newHash, err := hashPassword(newPassword)
@@ -567,10 +576,34 @@ func (s *Store) ListUsers(query string, limit, offset int) ([]User, int, error) 
 	return out, total, rows.Err()
 }
 
-func (s *Store) countAdmins() (int, error) {
-	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0`, RoleAdmin).Scan(&count)
-	return count, err
+// notLastActiveAdmin 是“目标行不是最后一个启用管理员”的 SQL 条件。
+// 把它直接写进 UPDATE/DELETE，让 SQLite 在同一个写事务内完成判定，
+// 避免“先 COUNT 再修改”在并发下两个请求都通过检查、最终没有可用管理员。
+const notLastActiveAdmin = `NOT (
+	role = 'admin' AND disabled = 0 AND NOT EXISTS (
+		SELECT 1 FROM users AS other
+		WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+	)
+)`
+
+// isLastActiveAdminTx reports whether targetID is currently the only enabled admin.
+// ErrNotFound means the row disappeared before this write transaction ran.
+func isLastActiveAdminTx(tx *sql.Tx, targetID string) (bool, error) {
+	var value int
+	err := tx.QueryRow(
+		`SELECT CASE WHEN role = 'admin' AND disabled = 0 AND NOT EXISTS (
+			SELECT 1 FROM users AS other
+			WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+		) THEN 1 ELSE 0 END
+		FROM users WHERE id = ?`, targetID,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == 1, nil
 }
 
 // UpdateUser applies admin edits to one account.
@@ -587,37 +620,67 @@ func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, d
 			return nil, ErrCannotModifySelf
 		}
 	}
-	if role != nil {
-		if *role != RoleAdmin && *role != RoleUser {
-			return nil, fmt.Errorf("角色只能是 admin 或 user")
-		}
-		if target.Role == RoleAdmin && *role == RoleUser {
-			admins, err := s.countAdmins()
-			if err != nil {
-				return nil, err
-			}
-			if admins <= 1 {
-				return nil, ErrLastAdmin
-			}
-		}
+	if role != nil && *role != RoleAdmin && *role != RoleUser {
+		return nil, fmt.Errorf("角色只能是 admin 或 user")
 	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
 	if disabled != nil {
-		if _, err := tx.Exec(`UPDATE users SET disabled = ? WHERE id = ?`, boolInt(*disabled), targetID); err != nil {
-			return nil, err
-		}
 		if *disabled {
+			result, err := tx.Exec(
+				`UPDATE users SET disabled = 1 WHERE id = ? AND `+notLastActiveAdmin, targetID,
+			)
+			if err != nil {
+				return nil, err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			// 值已经是 1（重复停用）时 RowsAffected 也可能是 0，需要回查区分。
+			if affected == 0 {
+				last, err := isLastActiveAdminTx(tx, targetID)
+				if err != nil {
+					return nil, err
+				}
+				if last {
+					return nil, ErrLastAdmin
+				}
+			}
 			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, targetID); err != nil {
 				return nil, err
 			}
+		} else if _, err := tx.Exec(`UPDATE users SET disabled = 0 WHERE id = ?`, targetID); err != nil {
+			return nil, err
 		}
 	}
 	if role != nil {
-		if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, targetID); err != nil {
+		if *role == RoleUser {
+			result, err := tx.Exec(
+				`UPDATE users SET role = 'user' WHERE id = ? AND `+notLastActiveAdmin, targetID,
+			)
+			if err != nil {
+				return nil, err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if affected == 0 {
+				last, err := isLastActiveAdminTx(tx, targetID)
+				if err != nil {
+					return nil, err
+				}
+				if last {
+					return nil, ErrLastAdmin
+				}
+			}
+		} else if _, err := tx.Exec(`UPDATE users SET role = 'admin' WHERE id = ?`, targetID); err != nil {
 			return nil, err
 		}
 	}
@@ -642,27 +705,36 @@ func (s *Store) DeleteUser(actor *User, targetID string) error {
 	if actor != nil && target.ID == actor.ID {
 		return ErrCannotModifySelf
 	}
-	if target.Role == RoleAdmin {
-		admins, err := s.countAdmins()
-		if err != nil {
-			return err
-		}
-		if admins <= 1 {
-			return ErrLastAdmin
-		}
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// 先原子删除目标行；若它是最后一个启用管理员，条件不匹配，整个事务回滚，
+	// 不会留下“用户已删、关联数据还在”的半截状态。
+	result, err := tx.Exec(`DELETE FROM users WHERE id = ? AND `+notLastActiveAdmin, targetID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		last, err := isLastActiveAdminTx(tx, targetID)
+		if err != nil {
+			return err
+		}
+		if last {
+			return ErrLastAdmin
+		}
+		return ErrNotFound
+	}
 	for _, table := range []string{"lists", "tasks", "tombstones", "sync_batches", "sessions", "password_resets", "email_verifications"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, targetID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, targetID); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
@@ -771,13 +843,6 @@ func (s *Store) ListAudit(limit, offset int, action string) ([]AuditEntry, int, 
 		out = append(out, entry)
 	}
 	return out, total, rows.Err()
-}
-
-func boolInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
 }
 
 // CreateEmailVerification issues a single-use token (SHA-256 stored) valid for 24h.

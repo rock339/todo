@@ -20,7 +20,7 @@
 
 | 端 | 技术栈 | 位置 | 状态 |
 | --- | --- | --- | --- |
-| Web | React 18 + TypeScript + Vite（PWA） | `src/`、`public/` | 已构建、38 项测试通过；含初始化向导、管理后台与邮箱验证 |
+| Web | React 18 + TypeScript + Vite（PWA） | `src/`、`public/` | 已构建、53 项测试通过；含初始化向导、管理后台与邮箱验证 |
 | Android | Kotlin 2.0 + Jetpack Compose + OkHttp + WorkManager | `clients/android/` | `assembleDebug` 成功；JVM 单测 5/5；Compose UI 测试已编译未运行 |
 | iOS | SwiftUI + URLSession + XCTest | `clients/ios/` | 源码与 Xcode 工程齐备；本环境无 Xcode，**未编译**（仅语法级自检） |
 
@@ -130,7 +130,7 @@ go run .             # 读取 ../dist 作为静态目录
 
 ### 离线
 
-- 所有数据先写入 `localStorage`（键 `microsoft-todo-web:v4`），断网可正常增删改查。
+- 所有数据先写入 `localStorage`，断网可正常增删改查。游客使用 `microsoft-todo-web:v4`，登录后按账号使用 `microsoft-todo-web:v4:account:<邮箱>`，账号之间、游客与账号之间互不读写对方数据。
 - 恢复在线后自动同步；也可在同步面板手动触发。
 - 本地未确认的编辑通过 `pending` 修订号保护，不会被远端结果覆盖。
 
@@ -178,8 +178,11 @@ go run .             # 读取 ../dist 作为静态目录
 
 - **登录保护**：同一账号连续失败达到阈值（默认 5 次）后锁定（默认 15 分钟）；同一 IP 5 分钟内失败超过 20 次触发限流，均返回 429 并带 `Retry-After`。
 - **邮箱验证**：管理员可开启「要求邮箱验证」，开启后未验证账号调用同步接口返回 `EMAIL_NOT_VERIFIED`；登录、会话与重发验证仍可用。
-- 不能停用、降级或删除自己；不能移除最后一个管理员。
-- 密码 bcrypt 哈希；Token 为 32 字节随机数，服务端只存 SHA-256。
+- 不能停用、降级或删除自己；不能移除最后一个管理员（检查与写入在同一事务内完成，并发下也不会归零）。
+- 密码 bcrypt 哈希，长度为 8 位以上且不超过 72 字节（bcrypt 上限）；登录与改密对超长输入直接拒绝，不会因截断而误判通过。
+- Token 为 32 字节随机数，服务端只存 SHA-256。
+- 响应统一带 `Content-Security-Policy`、`X-Content-Type-Options`、`X-Frame-Options` 等安全头；HTTP 服务设置了读写与空闲超时。
+- 文本响应与静态资源按 `Accept-Encoding` 自动 gzip；Vite 哈希产物使用 `immutable` 长缓存。
 - 会话有效期默认 30 天，可在系统设置调整为 1–365 天。
 - 所有登录、密码、会话与后台操作写入审计日志。
 
@@ -269,14 +272,14 @@ go run .             # 读取 ../dist 作为静态目录
 │   ├── syncStatus.ts          # 同步状态文案
 │   ├── styles.css             # --ds-* 设计变量与布局
 │   ├── components/            # Sidebar / TaskView / TaskDetail / SyncPanel / ConfirmDialog / Icons
-│   └── *.test.ts(x)           # Vitest：单元 + 主链路 + 初始化/后台/会话/验证（9 个文件 38 项）
+│   └── *.test.ts(x)           # Vitest：单元 + 主链路 + 初始化/后台/会话/验证（11 个文件 53 项）
 ├── server/
 │   ├── go.mod / go.sum
 │   ├── main.go                # HTTP 路由、CORS、统一错误、静态资源
 │   ├── store.go               # SQLite、鉴权、同步与 LWW
 │   ├── accounts.go            # 账户生命周期、会话、设置、审计
 │   ├── web_embed.go           # -tags embedweb：内嵌前端
-│   └── *_test.go              # Go 测试（27 个测试函数 / 40 个用例）
+│   └── *_test.go              # Go 测试（41 个测试函数 / 64 个用例）
 ├── scripts/
 │   ├── build.sh               # 构建内嵌前端的单二进制
 │   └── start.sh               # 一键构建并启动
@@ -649,8 +652,8 @@ docker compose up -d --build
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| 前端单元 + UI 测试 | `npm test` | 9 个测试文件、**38 项全部通过** |
-| Go 测试 | `npm run test:server`（`go test ./...`） | **27 个测试函数、40 个用例全部通过** |
+| 前端单元 + UI 测试 | `npm test` | 11 个测试文件、**53 项全部通过** |
+| Go 测试 | `npm run test:server`（`go test ./...`） | **41 个测试函数、64 个用例全部通过** |
 | Lint | `npm run lint` | 无错误 |
 | 类型检查 | `npm run typecheck` | 通过 |
 | 生产构建 | `npm run build` | 成功（Vite 5） |

@@ -74,7 +74,7 @@ func newHandlerWith(store *Store, webDir string, sender EmailSender, publicBaseU
 	mux.HandleFunc("/api/sync", api.handleSync)
 	mux.HandleFunc("/api/", api.handleAPINotFound)
 	mux.Handle("/", staticHandler(webDir))
-	return withCORS(mux, policy)
+	return withSecurityHeaders(withGzip(withCORS(mux, policy)))
 }
 
 func main() {
@@ -112,7 +112,17 @@ func main() {
 	if needed, _ := store.SetupNeeded(); needed {
 		log.Printf("尚未初始化管理员：打开 http://localhost%s/ 完成引导，或设置 TODO_ADMIN_EMAIL / TODO_ADMIN_PASSWORD 自动创建", addr)
 	}
-	if err := http.ListenAndServe(addr, newHandlerWith(store, *webDir, LogEmailSender{}, publicBase, corsPolicy)); err != nil {
+	handler := newHandlerWith(store, *webDir, LogEmailSender{}, publicBase, corsPolicy)
+	// 显式设置超时，避免慢连接或超大请求头长期占用连接。
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
 }
@@ -185,6 +195,8 @@ func errorCodeFor(status int, message string) string {
 		return "INVALID_EMAIL"
 	case ErrWeakPassword.Error():
 		return "WEAK_PASSWORD"
+	case ErrPasswordTooLong.Error():
+		return "PASSWORD_TOO_LONG"
 	case ErrEmailTaken.Error():
 		return "EMAIL_TAKEN"
 	case ErrRegistrationClosed.Error():
@@ -427,7 +439,7 @@ func (a *apiServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	user, token, err := a.store.Register(creds.Email, creds.Password)
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrWeakPassword):
+		case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrWeakPassword), errors.Is(err, ErrPasswordTooLong):
 			writeError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, ErrEmailTaken):
 			writeError(w, http.StatusConflict, err.Error())
@@ -570,7 +582,7 @@ func (a *apiServer) handleChangePassword(w http.ResponseWriter, r *http.Request)
 		switch {
 		case errors.Is(err, ErrInvalidPassword):
 			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, ErrWeakPassword):
+		case errors.Is(err, ErrWeakPassword), errors.Is(err, ErrPasswordTooLong):
 			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			log.Printf("change password: %v", err)
@@ -815,7 +827,7 @@ func (a *apiServer) handleAdminUserByID(w http.ResponseWriter, r *http.Request) 
 			switch {
 			case errors.Is(err, ErrNotFound):
 				writeError(w, http.StatusNotFound, "not found")
-			case errors.Is(err, ErrWeakPassword):
+			case errors.Is(err, ErrWeakPassword), errors.Is(err, ErrPasswordTooLong):
 				writeError(w, http.StatusBadRequest, err.Error())
 			default:
 				log.Printf("admin set password: %v", err)
@@ -1174,6 +1186,10 @@ func setStaticHeaders(w http.ResponseWriter, rel string) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	}
+	// Vite 产物带内容哈希，可以长期强缓存；其余资源保持不变，避免升级后读到旧文件。
+	if strings.HasPrefix(filepath.ToSlash(rel), "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	if filepath.Base(rel) == "sw.js" {
 		w.Header().Set("Cache-Control", "no-cache")

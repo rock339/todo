@@ -60,13 +60,23 @@ export const LIST_COLORS = [
   '#a4262c',
 ] as const;
 
-const STORAGE_KEY = 'microsoft-todo-web:v4';
-const STORAGE_CORRUPT_PREFIX = `${STORAGE_KEY}:corrupt:`;
+/** 未登录游客的存储键。保留原键，避免升级后丢失游客本地数据。 */
+export const GUEST_TODO_STORAGE_KEY = 'microsoft-todo-web:v4';
 const LEGACY_STORAGE_KEYS = [
   'microsoft-todo-web:v3',
   'microsoft-todo-web:v2',
   'microsoft-todo-web:v1',
 ];
+
+/**
+ * 每个账号使用独立存档。邮箱在服务端会 trim + 小写归一化，且没有改邮箱接口，
+ * 因此可作为稳定的本地命名空间；游客与账号、账号与账号之间绝不共用同一份数据。
+ */
+export function todoStorageKey(accountEmail?: string | null): string {
+  const email = accountEmail?.trim().toLowerCase();
+  if (!email) return GUEST_TODO_STORAGE_KEY;
+  return `${GUEST_TODO_STORAGE_KEY}:account:${encodeURIComponent(email)}`;
+}
 
 export function pendingKey(entity: 'list' | 'task', id: string): string {
   return `${entity}:${id}`;
@@ -258,39 +268,66 @@ function normalizeState(raw: string): TodoState {
 
 export type LoadedState = {
   state: TodoState;
-  /** 本地存档无法解析时为 true：原始内容已备份到 STORAGE_KEY:corrupt:* 。 */
+  /** 本地存档无法解析时为 true：原始内容已备份到 <storageKey>:corrupt:* 。 */
   recoveredFromCorruption: boolean;
+  /** 本次读取使用的账号命名空间。 */
+  storageKey: string;
 };
 
-function backupCorruptState(raw: string): boolean {
+function backupCorruptState(storageKey: string, raw: string): boolean {
   try {
-    window.localStorage.setItem(`${STORAGE_CORRUPT_PREFIX}${Date.now()}`, raw);
+    window.localStorage.setItem(`${storageKey}:corrupt:${Date.now()}`, raw);
     return true;
   } catch {
     return false;
   }
 }
 
-export function loadState(): LoadedState {
+export type LoadStateOptions = {
+  /**
+   * 仅用于应用启动时恢复已有会话：承接旧版本的全局存档，避免老登录用户升级后
+   * 看不到数据。账号切换时必须为 false，否则会把游客/上一账号数据带入新账号。
+   */
+  adoptLegacyGlobal?: boolean;
+};
+
+export function loadState(
+  accountEmail?: string | null,
+  options: LoadStateOptions = {},
+): LoadedState {
+  const storageKey = todoStorageKey(accountEmail);
+  const isGuest = storageKey === GUEST_TODO_STORAGE_KEY;
   let raw: string | null = null;
   try {
-    const current = window.localStorage.getItem(STORAGE_KEY);
+    const current = window.localStorage.getItem(storageKey);
     if (current) {
       raw = current;
-      return { state: normalizeState(current), recoveredFromCorruption: false };
+      return { state: normalizeState(current), recoveredFromCorruption: false, storageKey };
     }
 
+    // 旧版本只有一个全局键。游客始终可以迁移；已登录老用户只在启动恢复会话时
+    // 承接一次。普通登录/注册与账号切换不会读取这里。
     let legacyRaw: string | null = null;
-    for (const key of LEGACY_STORAGE_KEYS) {
-      legacyRaw = window.localStorage.getItem(key);
-      if (legacyRaw) break;
+    if (isGuest || options.adoptLegacyGlobal) {
+      legacyRaw = window.localStorage.getItem(GUEST_TODO_STORAGE_KEY);
+      if (!legacyRaw && isGuest) {
+        for (const key of LEGACY_STORAGE_KEYS) {
+          legacyRaw = window.localStorage.getItem(key);
+          if (legacyRaw) break;
+        }
+      }
     }
     if (!legacyRaw) {
-      return { state: createSeed(), recoveredFromCorruption: false };
+      return {
+        state: isGuest ? createSeed() : emptyState(),
+        recoveredFromCorruption: false,
+        storageKey,
+      };
     }
     raw = legacyRaw;
 
-    // v1-v3 用户升级后，把已有数据标记为待同步，登录时自动上传
+    // 旧版本地数据（v1-v3 升级，或老登录用户首次进入账号空间）重新排队上传，
+    // 避免 cursor=0 拉到的远端增量覆盖尚未同步的本地修改。
     const migrated = normalizeState(legacyRaw);
     const keys = [
       ...migrated.lists.map((list) => pendingKey('list', list.id)),
@@ -300,20 +337,26 @@ export function loadState(): LoadedState {
       ),
     ];
     if (keys.length === 0) {
-      return { state: migrated, recoveredFromCorruption: false };
+      return { state: migrated, recoveredFromCorruption: false, storageKey };
     }
+    const revision = Math.max(1, migrated.changeSeq);
     return {
       state: {
         ...migrated,
-        pending: Object.fromEntries(keys.map((key) => [key, 1])),
-        changeSeq: 1,
+        pending: Object.fromEntries(keys.map((key) => [key, revision])),
+        changeSeq: revision,
       },
       recoveredFromCorruption: false,
+      storageKey,
     };
   } catch {
     // 解析失败：先备份原始字节，再以初始数据启动，绝不让后续写入覆盖掉原文。
-    const backedUp = raw ? backupCorruptState(raw) : false;
-    return { state: createSeed(), recoveredFromCorruption: backedUp };
+    const backedUp = raw ? backupCorruptState(storageKey, raw) : false;
+    return {
+      state: isGuest ? createSeed() : emptyState(),
+      recoveredFromCorruption: backedUp,
+      storageKey,
+    };
   }
 }
 
@@ -375,7 +418,8 @@ export type TodoAction =
       tasks: TodoTask[];
       tombstones: Tombstone[];
       at: number;
-    };
+    }
+  | { type: 'state/reset'; state: TodoState };
 
 export function todoReducer(state: TodoState, action: TodoAction): TodoState {
   switch (action.type) {
@@ -783,6 +827,8 @@ export function todoReducer(state: TodoState, action: TodoAction): TodoState {
         changeSeq: pending.changeSeq,
       };
     }
+    case 'state/reset':
+      return action.state;
     default:
       return state;
   }
@@ -792,20 +838,45 @@ export function nextListColor(listCount: number): string {
   return LIST_COLORS[listCount % LIST_COLORS.length];
 }
 
-export function useTodoStore() {
-  const [loaded] = useState<LoadedState>(loadState);
+export function useTodoStore(accountEmail?: string | null, adoptLegacyGlobal = false) {
+  const identity = accountEmail?.trim().toLowerCase() ?? null;
+  const storageKey = todoStorageKey(identity);
+  const [loaded, setLoaded] = useState<LoadedState>(() =>
+    loadState(identity, { adoptLegacyGlobal }),
+  );
   const [state, dispatch] = useReducer(todoReducer, loaded.state);
   const [storageError, setStorageError] = useState(false);
-  const recoveredFromCorruption = loaded.recoveredFromCorruption;
+  const [recoveredFromCorruption, setRecoveredFromCorruption] = useState(
+    loaded.recoveredFromCorruption,
+  );
+  const storageReady = loaded.storageKey === storageKey;
+
+  // 账号变化后的第一次渲染仍持有旧 state：此时 storageReady=false，
+  // 界面不渲染业务数据、不写新键、也不发起同步。本 effect 先把旧空间落盘，
+  // 再一次性替换为目标账号的存档。
+  useEffect(() => {
+    if (loaded.storageKey === storageKey) return;
+    try {
+      window.localStorage.setItem(loaded.storageKey, JSON.stringify(state));
+    } catch {
+      // 旧空间写入失败不能阻塞切换；绝不能把旧 state 写进新账号空间。
+    }
+    const next = loadState(identity);
+    dispatch({ type: 'state/reset', state: next.state });
+    setLoaded(next);
+    setRecoveredFromCorruption(next.recoveredFromCorruption);
+    setStorageError(false);
+  }, [identity, loaded.storageKey, state, storageKey]);
 
   useEffect(() => {
+    if (!storageReady) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem(storageKey, JSON.stringify(state));
       setStorageError(false);
     } catch {
       setStorageError(true);
     }
-  }, [state]);
+  }, [state, storageKey, storageReady]);
 
   const actions = useMemo(
     () => ({
@@ -904,5 +975,11 @@ export function useTodoStore() {
     [state.lists.length],
   );
 
-  return { state, storageError, recoveredFromCorruption, ...actions };
+  return {
+    state,
+    storageError,
+    recoveredFromCorruption,
+    storageReady,
+    ...actions,
+  };
 }

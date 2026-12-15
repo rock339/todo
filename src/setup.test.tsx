@@ -79,7 +79,8 @@ describe('首次启动初始化', () => {
     await user.click(screen.getByRole('button', { name: '创建管理员并进入' }));
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '新建清单' })).toBeInTheDocument();
+      // 新管理员账号的本地空间是空的，侧栏直接进入“输入清单名称”状态。
+      expect(screen.getByRole('textbox', { name: '新清单名称' })).toBeInTheDocument();
     });
 
     const initCall = fetchMock.mock.calls.find(([input]) => String(input).includes('/api/setup/init'));
