@@ -15,6 +15,7 @@ import {
   requestSync,
   saveSyncSession,
   SyncError,
+  type SyncChanges,
   type SyncSession,
 } from './sync';
 import { logout as logoutRequest } from './api';
@@ -29,6 +30,7 @@ export type SyncStatus =
 
 /** 单次 syncNow 最多翻多少页增量，防止服务端异常时无限循环。 */
 const MAX_SYNC_PAGES = 20;
+const EMPTY_CHANGES: SyncChanges = { lists: [], tasks: [], tombstones: [] };
 
 type SyncStoreActions = {
   applySyncSuccess: (
@@ -62,7 +64,13 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const sessionRef = useRef(session);
   const stateRef = useRef(state);
   const actionsRef = useRef(actions);
-  const inFlight = useRef(false);
+  const activeSyncsRef = useRef(new Set<number>());
+  const sessionGenerationRef = useRef(0);
+  const rerunSyncRef = useRef<number | null>(null);
+  const authSequenceRef = useRef(0);
+  const continuationSequenceRef = useRef(0);
+  const [continuation, setContinuation] = useState<{ id: number; generation: number } | null>(null);
+  const [sessionVersion, setSessionVersion] = useState(0);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -75,6 +83,15 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   useEffect(() => {
     actionsRef.current = actions;
   }, [actions]);
+
+  useEffect(() => {
+    const activeSyncs = activeSyncsRef.current;
+    return () => {
+      sessionGenerationRef.current += 1;
+      authSequenceRef.current += 1;
+      activeSyncs.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const onOnline = () => setOnline(true);
@@ -90,25 +107,41 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
   const syncNow = useCallback(async () => {
     const start = sessionRef.current;
     if (!start || typeof navigator === 'undefined' || !navigator.onLine) return;
-    if (inFlight.current) return;
 
-    inFlight.current = true;
+    const generation = sessionGenerationRef.current;
+    const isCurrent = () =>
+      sessionGenerationRef.current === generation &&
+      sessionRef.current?.token === start.token;
+    if (activeSyncsRef.current.has(generation)) {
+      // 同一会话的重复触发合并为结束后的一次补跑。
+      rerunSyncRef.current = generation;
+      return;
+    }
+
+    activeSyncsRef.current.add(generation);
     setSyncing(true);
     setError(null);
+    let needsContinuation = false;
+    let progressed = false;
 
     try {
-      // 服务端对单次增量有上限，hasMore 为真时继续拉下一页，避免只同步了一半。
+      // 同一轮只收集一次本地变更；后续页仅拉取增量，避免重复提交和旧快照。
+      const firstPage = collectChanges(stateRef.current);
       let cursor = start.cursor;
       for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
-        const { changes, snapshot } = collectChanges(stateRef.current);
-        const result = await requestSync({ ...start, cursor }, changes);
-        if (sessionRef.current?.token !== start.token) return;
+        const isFirstPage = page === 0;
+        const result = await requestSync(
+          { ...start, cursor },
+          isFirstPage ? firstPage.changes : EMPTY_CHANGES,
+        );
+        if (!isCurrent()) return;
 
+        const previousCursor = cursor;
         actionsRef.current.applySyncSuccess(
           result.lists,
           result.tasks,
           result.tombstones,
-          snapshot,
+          isFirstPage ? firstPage.snapshot : [],
         );
         cursor = result.cursor;
         const next: SyncSession = {
@@ -119,26 +152,45 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
         saveSyncSession(next);
         sessionRef.current = next;
         setSession(next);
+        progressed = true;
+
         if (!result.hasMore) break;
+        if (cursor === previousCursor) {
+          setError('同步分页游标未推进，请稍后重试');
+          break;
+        }
+        if (page === MAX_SYNC_PAGES - 1) needsContinuation = true;
       }
     } catch (err) {
-      if (sessionRef.current?.token !== start.token) return;
+      if (!isCurrent()) return;
       if (err instanceof SyncError && err.status === 401) {
+        sessionGenerationRef.current += 1;
         clearSyncSession();
         sessionRef.current = null;
         setSession(null);
+        setSessionVersion((value) => value + 1);
+        setSyncing(false);
         setError('登录已过期，请重新登录');
       } else {
         setError(err instanceof Error ? err.message : '同步失败');
       }
     } finally {
-      inFlight.current = false;
-      setSyncing(false);
+      activeSyncsRef.current.delete(generation);
+      if (isCurrent()) {
+        setSyncing(false);
+        const requestedRerun = rerunSyncRef.current === generation;
+        rerunSyncRef.current = null;
+        if (needsContinuation || (requestedRerun && progressed)) {
+          continuationSequenceRef.current += 1;
+          setContinuation({ id: continuationSequenceRef.current, generation });
+        }
+      }
     }
   }, []);
 
   const authenticate = useCallback(
     async (mode: 'login' | 'register', email: string, password: string) => {
+      const requestID = ++authSequenceRef.current;
       setAuthBusy(true);
       setError(null);
       try {
@@ -146,6 +198,8 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
           mode === 'login'
             ? await loginApi(email.trim(), password)
             : await registerApi(email.trim(), password);
+        if (requestID !== authSequenceRef.current) return false;
+
         const next: SyncSession = {
           token: auth.token,
           email: auth.email,
@@ -154,15 +208,19 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
           cursor: 0,
           lastSyncAt: null,
         };
+        sessionGenerationRef.current += 1;
+        rerunSyncRef.current = null;
         saveSyncSession(next);
         sessionRef.current = next;
         setSession(next);
+        setSessionVersion((value) => value + 1);
         return true;
       } catch (err) {
+        if (requestID !== authSequenceRef.current) return false;
         setError(authErrorMessage(err, mode));
         return false;
       } finally {
-        setAuthBusy(false);
+        if (requestID === authSequenceRef.current) setAuthBusy(false);
       }
     },
     [],
@@ -180,6 +238,9 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
 
   const logout = useCallback(() => {
     const current = sessionRef.current;
+    authSequenceRef.current += 1;
+    sessionGenerationRef.current += 1;
+    rerunSyncRef.current = null;
     if (current?.token) {
       void logoutRequest(current.token).catch(() => {
         // 服务端不可达时仍然清理本地会话，避免残留登录态
@@ -188,8 +249,10 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
     clearSyncSession();
     sessionRef.current = null;
     setSession(null);
+    setSessionVersion((value) => value + 1);
     setError(null);
     setSyncing(false);
+    setAuthBusy(false);
   }, []);
 
   useEffect(() => {
@@ -198,9 +261,10 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
       void syncNow();
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [session?.token, online, syncNow]);
+  }, [session?.token, sessionVersion, online, syncNow]);
 
   const pendingCount = Object.keys(state.pending).length;
+  const changeSeq = state.changeSeq;
 
   useEffect(() => {
     if (!session?.token || !online || pendingCount === 0) return;
@@ -208,7 +272,22 @@ export function useSync(state: TodoState, actions: SyncStoreActions) {
       void syncNow();
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [session?.token, online, pendingCount, syncNow]);
+  }, [session?.token, sessionVersion, online, pendingCount, changeSeq, syncNow]);
+
+  useEffect(() => {
+    if (
+      !continuation ||
+      continuation.generation !== sessionGenerationRef.current ||
+      !session?.token ||
+      !online
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncNow();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [continuation, session?.token, online, syncNow]);
 
   useEffect(() => {
     const onVisible = () => {
