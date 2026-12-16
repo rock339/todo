@@ -29,7 +29,8 @@ export type SyncSession = {
   lastSyncAt: number | null;
 };
 
-const SESSION_KEY = 'microsoft-todo-web:sync-session:v1';
+export const SYNC_SESSION_KEY = 'microsoft-todo-web:sync-session:v1';
+const PROGRESS_KEY_PREFIX = 'microsoft-todo-web:sync-progress:v1:';
 const API_BASE = '/api';
 
 export class SyncError extends Error {
@@ -46,6 +47,7 @@ async function postJson<T>(
   path: string,
   body: unknown,
   token?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
   let response: Response;
   try {
@@ -56,8 +58,10 @@ async function postJson<T>(
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(body),
+      signal,
     });
   } catch {
+    if (signal?.aborted) throw new SyncError(0, '同步请求已取消');
     throw new SyncError(0, '网络不可用，稍后会自动重试');
   }
 
@@ -164,6 +168,7 @@ export function collectChanges(state: TodoState): {
 export async function requestSync(
   session: SyncSession,
   changes: SyncChanges,
+  signal?: AbortSignal,
 ): Promise<SyncResult> {
   const batchId =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -174,6 +179,7 @@ export async function requestSync(
     '/sync',
     { cursor: session.cursor, batchId, changes },
     session.token,
+    signal,
   );
 
   if (
@@ -195,9 +201,42 @@ export async function requestSync(
   };
 }
 
+type TabSyncProgress = { cursor: number; lastSyncAt: number | null };
+
+function progressStorageKey(token: string): string {
+  return `${PROGRESS_KEY_PREFIX}${encodeURIComponent(token)}`;
+}
+
+/** 同步进度只属于当前标签页，不能借用其他标签页可能尚未合并的 cursor。 */
+export function loadSyncProgress(token: string): TabSyncProgress {
+  const fallback = { cursor: 0, lastSyncAt: null };
+  try {
+    const raw = window.sessionStorage.getItem(progressStorageKey(token));
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<TabSyncProgress> | null;
+    const cursor = typeof parsed?.cursor === 'number' && Number.isFinite(parsed.cursor)
+      ? Math.max(0, Math.floor(parsed.cursor))
+      : 0;
+    return {
+      cursor,
+      lastSyncAt: typeof parsed?.lastSyncAt === 'number' ? parsed.lastSyncAt : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveSyncProgress(token: string, progress: TabSyncProgress): void {
+  try {
+    window.sessionStorage.setItem(progressStorageKey(token), JSON.stringify(progress));
+  } catch {
+    // 会话存储不可用时退回内存中的进度，不阻塞同步。
+  }
+}
+
 export function loadSyncSession(): SyncSession | null {
   try {
-    const raw = window.localStorage.getItem(SESSION_KEY);
+    const raw = window.localStorage.getItem(SYNC_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SyncSession> | null;
     if (
@@ -228,7 +267,7 @@ export function loadSyncSession(): SyncSession | null {
 
 export function saveSyncSession(session: SyncSession): void {
   try {
-    window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    window.localStorage.setItem(SYNC_SESSION_KEY, JSON.stringify(session));
   } catch {
     // 会话写入失败不阻塞离线使用
   }
@@ -236,7 +275,7 @@ export function saveSyncSession(session: SyncSession): void {
 
 export function clearSyncSession(): void {
   try {
-    window.localStorage.removeItem(SESSION_KEY);
+    window.localStorage.removeItem(SYNC_SESSION_KEY);
   } catch {
     // ignore
   }

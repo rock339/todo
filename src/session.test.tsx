@@ -100,6 +100,13 @@ describe('登录设备管理', () => {
     render(<App />);
     const user = userEvent.setup();
 
+    await waitFor(() => {
+      const migrated = JSON.parse(
+        localStorage.getItem('microsoft-todo-web:v4:account:me%40example.com') ?? '{}',
+      ) as { pending?: Record<string, number> };
+      expect(migrated.pending).toMatchObject({ 'list:list_a': 1 });
+    });
+
     await user.click(screen.getByRole('button', { name: '打开同步与备份' }));
     expect(await screen.findByText('iPhone')).toBeInTheDocument();
     expect(screen.getByText('当前设备')).toBeInTheDocument();

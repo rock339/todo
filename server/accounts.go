@@ -116,6 +116,9 @@ func hashPassword(password string) (string, error) {
 	if utf8.RuneCountInString(password) < 8 {
 		return "", ErrWeakPassword
 	}
+	if len(password) > 72 {
+		return "", ErrPasswordTooLong
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -325,7 +328,8 @@ func (s *Store) ChangePassword(userID, currentPassword, newPassword string) erro
 	if err != nil {
 		return err
 	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(currentPassword)) != nil {
+	if len(currentPassword) > 72 ||
+		bcrypt.CompareHashAndPassword([]byte(hash), []byte(currentPassword)) != nil {
 		return ErrInvalidPassword
 	}
 	newHash, err := hashPassword(newPassword)
@@ -487,18 +491,13 @@ func (s *Store) ListResetRequests(status string, limit, offset int) ([]ResetRequ
 
 // ResolveResetRequest sets a temporary password, revokes sessions and closes the ticket.
 func (s *Store) ResolveResetRequest(requestID, newPassword, adminID string) (*User, error) {
-	var userID, status string
-	err := s.db.QueryRow(
-		`SELECT user_id, status FROM password_resets WHERE id = ?`, requestID,
-	).Scan(&userID, &status)
+	var userID string
+	err := s.db.QueryRow(`SELECT user_id FROM password_resets WHERE id = ?`, requestID).Scan(&userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
-	}
-	if status != "pending" {
-		return nil, fmt.Errorf("该重置申请已处理")
 	}
 	newHash, err := hashPassword(newPassword)
 	if err != nil {
@@ -509,16 +508,28 @@ func (s *Store) ResolveResetRequest(requestID, newPassword, adminID string) (*Us
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID); err != nil {
+	result, err := tx.Exec(
+		`UPDATE password_resets SET status = 'resolved', resolved_at = ?, resolved_by = ?
+		 WHERE id = ? AND status = 'pending'`,
+		nowMillis(), adminID, requestID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, fmt.Errorf("该重置申请已处理")
+	}
+	if _, err := tx.Exec(
+		`UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = 0 WHERE id = ?`,
+		newHash, userID,
+	); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(
-		`UPDATE password_resets SET status = 'resolved', resolved_at = ?, resolved_by = ? WHERE id = ?`,
-		nowMillis(), adminID, requestID,
-	); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -567,10 +578,27 @@ func (s *Store) ListUsers(query string, limit, offset int) ([]User, int, error) 
 	return out, total, rows.Err()
 }
 
-func (s *Store) countAdmins() (int, error) {
+// notLastActiveAdmin 阻止停用、降级或删除最后一个启用管理员。
+// 条件与写入在同一条 SQL 中求值，避免“先 COUNT 后写入”的并发窗口。
+const notLastActiveAdmin = `NOT (
+	users.role = 'admin' AND users.disabled = 0 AND NOT EXISTS (
+		SELECT 1 FROM users AS other
+		WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> users.id
+	)
+)`
+
+func isLastActiveAdminTx(tx *sql.Tx, targetID string) (bool, error) {
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0`, RoleAdmin).Scan(&count)
-	return count, err
+	err := tx.QueryRow(
+		`SELECT COUNT(*) FROM users AS target
+		 WHERE target.id = ? AND target.role = 'admin' AND target.disabled = 0
+		   AND NOT EXISTS (
+		     SELECT 1 FROM users AS other
+		     WHERE other.role = 'admin' AND other.disabled = 0 AND other.id <> target.id
+		   )`,
+		targetID,
+	).Scan(&count)
+	return count > 0, err
 }
 
 // UpdateUser applies admin edits to one account.
@@ -587,19 +615,8 @@ func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, d
 			return nil, ErrCannotModifySelf
 		}
 	}
-	if role != nil {
-		if *role != RoleAdmin && *role != RoleUser {
-			return nil, fmt.Errorf("角色只能是 admin 或 user")
-		}
-		if target.Role == RoleAdmin && *role == RoleUser {
-			admins, err := s.countAdmins()
-			if err != nil {
-				return nil, err
-			}
-			if admins <= 1 {
-				return nil, ErrLastAdmin
-			}
-		}
+	if role != nil && *role != RoleAdmin && *role != RoleUser {
+		return nil, fmt.Errorf("角色只能是 admin 或 user")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -607,8 +624,28 @@ func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, d
 	}
 	defer func() { _ = tx.Rollback() }()
 	if disabled != nil {
-		if _, err := tx.Exec(`UPDATE users SET disabled = ? WHERE id = ?`, boolInt(*disabled), targetID); err != nil {
+		query := `UPDATE users SET disabled = ? WHERE id = ?`
+		args := []any{boolToInt(*disabled), targetID}
+		if *disabled {
+			query = `UPDATE users SET disabled = 1 WHERE id = ? AND ` + notLastActiveAdmin
+			args = []any{targetID}
+		}
+		result, err := tx.Exec(query, args...)
+		if err != nil {
 			return nil, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if affected == 0 && *disabled {
+			last, err := isLastActiveAdminTx(tx, targetID)
+			if err != nil {
+				return nil, err
+			}
+			if last {
+				return nil, ErrLastAdmin
+			}
 		}
 		if *disabled {
 			if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, targetID); err != nil {
@@ -617,8 +654,28 @@ func (s *Store) UpdateUser(actor *User, targetID string, disabled *bool, role, d
 		}
 	}
 	if role != nil {
-		if _, err := tx.Exec(`UPDATE users SET role = ? WHERE id = ?`, *role, targetID); err != nil {
+		query := `UPDATE users SET role = ? WHERE id = ?`
+		args := []any{*role, targetID}
+		if *role == RoleUser {
+			query = `UPDATE users SET role = 'user' WHERE id = ? AND ` + notLastActiveAdmin
+			args = []any{targetID}
+		}
+		result, err := tx.Exec(query, args...)
+		if err != nil {
 			return nil, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if affected == 0 && *role == RoleUser {
+			last, err := isLastActiveAdminTx(tx, targetID)
+			if err != nil {
+				return nil, err
+			}
+			if last {
+				return nil, ErrLastAdmin
+			}
 		}
 	}
 	if displayName != nil {
@@ -642,27 +699,33 @@ func (s *Store) DeleteUser(actor *User, targetID string) error {
 	if actor != nil && target.ID == actor.ID {
 		return ErrCannotModifySelf
 	}
-	if target.Role == RoleAdmin {
-		admins, err := s.countAdmins()
-		if err != nil {
-			return err
-		}
-		if admins <= 1 {
-			return ErrLastAdmin
-		}
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`DELETE FROM users WHERE id = ? AND `+notLastActiveAdmin, targetID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		last, err := isLastActiveAdminTx(tx, targetID)
+		if err != nil {
+			return err
+		}
+		if last {
+			return ErrLastAdmin
+		}
+		return ErrNotFound
+	}
 	for _, table := range []string{"lists", "tasks", "tombstones", "sync_batches", "sessions", "password_resets", "email_verifications"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, targetID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, targetID); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
@@ -771,13 +834,6 @@ func (s *Store) ListAudit(limit, offset int, action string) ([]AuditEntry, int, 
 		out = append(out, entry)
 	}
 	return out, total, rows.Err()
-}
-
-func boolInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
 }
 
 // CreateEmailVerification issues a single-use token (SHA-256 stored) valid for 24h.

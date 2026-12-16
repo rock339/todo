@@ -412,10 +412,7 @@ func (s *Store) Register(email, password string) (*User, string, error) {
 	if err := validateEmail(email); err != nil {
 		return nil, "", err
 	}
-	if utf8.RuneCountInString(password) < 8 {
-		return nil, "", ErrWeakPassword
-	}
-	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	passwordHash, err := hashPassword(password)
 	if err != nil {
 		return nil, "", err
 	}
@@ -472,16 +469,15 @@ func (s *Store) Login(email, password, userAgent, ip string) (*User, string, err
 		displayName   string
 		disabled      int
 		emailVerified int
-		failed        int
 		lockedUntil   int64
 		createdAt     int64
 	)
 	err := s.db.QueryRow(
 		`SELECT id, password_hash, role, display_name, disabled, email_verified,
-		        failed_attempts, locked_until, created_at
+		        locked_until, created_at
 		 FROM users WHERE email = ?`,
 		email,
-	).Scan(&id, &passwordHash, &role, &displayName, &disabled, &emailVerified, &failed, &lockedUntil, &createdAt)
+	).Scan(&id, &passwordHash, &role, &displayName, &disabled, &emailVerified, &lockedUntil, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", ErrInvalidCredentials
 	}
@@ -497,26 +493,26 @@ func (s *Store) Login(email, password, userAgent, ip string) (*User, string, err
 		return nil, "", &AccountLockedError{RetryAfter: time.Duration(lockedUntil-now) * time.Millisecond}
 	}
 
-	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
+	if len(password) > 72 || bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
 		settings, settingsErr := s.Settings()
 		if settingsErr != nil {
 			return nil, "", settingsErr
 		}
-		attempts := failed + 1
-		if attempts >= settings.MaxLoginAttempts {
-			lockMillis := int64(settings.LockoutMinutes) * 60 * 1000
-			until := now + lockMillis
-			if _, updateErr := s.db.Exec(
-				`UPDATE users SET failed_attempts = 0, locked_until = ? WHERE id = ?`, until, id,
-			); updateErr != nil {
-				return nil, "", updateErr
-			}
-			return nil, "", &AccountLockedError{RetryAfter: time.Duration(lockMillis) * time.Millisecond}
-		}
-		if _, updateErr := s.db.Exec(
-			`UPDATE users SET failed_attempts = ? WHERE id = ?`, attempts, id,
-		); updateErr != nil {
+		lockMillis := int64(settings.LockoutMinutes) * 60 * 1000
+		until := now + lockMillis
+		var locked int
+		if updateErr := s.db.QueryRow(
+			`UPDATE users
+			 SET failed_attempts = CASE WHEN failed_attempts + 1 >= ? THEN 0 ELSE failed_attempts + 1 END,
+			     locked_until = CASE WHEN failed_attempts + 1 >= ? THEN ? ELSE locked_until END
+			 WHERE id = ?
+			 RETURNING CASE WHEN locked_until > ? THEN 1 ELSE 0 END`,
+			settings.MaxLoginAttempts, settings.MaxLoginAttempts, until, id, now,
+		).Scan(&locked); updateErr != nil {
 			return nil, "", updateErr
+		}
+		if locked == 1 {
+			return nil, "", &AccountLockedError{RetryAfter: time.Duration(lockMillis) * time.Millisecond}
 		}
 		return nil, "", ErrInvalidCredentials
 	}

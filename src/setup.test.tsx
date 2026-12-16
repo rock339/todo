@@ -79,7 +79,7 @@ describe('首次启动初始化', () => {
     await user.click(screen.getByRole('button', { name: '创建管理员并进入' }));
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '新建清单' })).toBeInTheDocument();
+      expect(screen.getByRole('textbox', { name: '新清单名称' })).toBeInTheDocument();
     });
 
     const initCall = fetchMock.mock.calls.find(([input]) => String(input).includes('/api/setup/init'));

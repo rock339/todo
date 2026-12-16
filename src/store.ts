@@ -60,13 +60,24 @@ export const LIST_COLORS = [
   '#a4262c',
 ] as const;
 
-const STORAGE_KEY = 'microsoft-todo-web:v4';
-const STORAGE_CORRUPT_PREFIX = `${STORAGE_KEY}:corrupt:`;
+export const GUEST_TODO_STORAGE_KEY = 'microsoft-todo-web:v4';
+const STORAGE_CORRUPT_SUFFIX = ':corrupt:';
 const LEGACY_STORAGE_KEYS = [
   'microsoft-todo-web:v3',
   'microsoft-todo-web:v2',
   'microsoft-todo-web:v1',
 ];
+
+export function normalizeAccountEmail(accountEmail?: string | null): string | null {
+  const email = accountEmail?.trim().toLowerCase();
+  return email || null;
+}
+
+export function todoStorageKey(accountEmail?: string | null): string {
+  const email = normalizeAccountEmail(accountEmail);
+  if (!email) return GUEST_TODO_STORAGE_KEY;
+  return `${GUEST_TODO_STORAGE_KEY}:account:${encodeURIComponent(email)}`;
+}
 
 export function pendingKey(entity: 'list' | 'task', id: string): string {
   return `${entity}:${id}`;
@@ -258,62 +269,97 @@ function normalizeState(raw: string): TodoState {
 
 export type LoadedState = {
   state: TodoState;
-  /** 本地存档无法解析时为 true：原始内容已备份到 STORAGE_KEY:corrupt:* 。 */
+  storageKey: string;
+  /** 本地存档无法解析时为 true：原始内容已备份到 <storageKey>:corrupt:* 。 */
   recoveredFromCorruption: boolean;
 };
 
-function backupCorruptState(raw: string): boolean {
+export type LoadStateOptions = {
+  /** 仅允许启动时恢复的已有会话承接旧全局档，主动登录/注册不得读取。 */
+  adoptLegacyGlobal?: boolean;
+};
+
+function backupCorruptState(storageKey: string, raw: string): boolean {
   try {
-    window.localStorage.setItem(`${STORAGE_CORRUPT_PREFIX}${Date.now()}`, raw);
+    window.localStorage.setItem(`${storageKey}${STORAGE_CORRUPT_SUFFIX}${Date.now()}`, raw);
     return true;
   } catch {
     return false;
   }
 }
 
-export function loadState(): LoadedState {
+function markAllPending(state: TodoState): TodoState {
+  const keys = [
+    ...state.lists.map((list) => pendingKey('list', list.id)),
+    ...state.tasks.map((task) => pendingKey('task', task.id)),
+    ...state.tombstones.map((tombstone) => pendingKey(tombstone.entity, tombstone.id)),
+  ];
+  if (keys.length === 0) return state;
+  const revision = Math.max(1, state.changeSeq);
+  return {
+    ...state,
+    pending: Object.fromEntries(keys.map((key) => [key, revision])),
+    changeSeq: revision,
+  };
+}
+
+export function loadState(
+  accountEmail?: string | null,
+  options: LoadStateOptions = {},
+): LoadedState {
+  const storageKey = todoStorageKey(accountEmail);
+  const isGuest = !normalizeAccountEmail(accountEmail);
   let raw: string | null = null;
   try {
-    const current = window.localStorage.getItem(STORAGE_KEY);
+    const current = window.localStorage.getItem(storageKey);
     if (current) {
       raw = current;
-      return { state: normalizeState(current), recoveredFromCorruption: false };
+      return {
+        state: normalizeState(current),
+        storageKey,
+        recoveredFromCorruption: false,
+      };
+    }
+
+    // 账号没有自己的存档时必须从空白开始，不能回退到游客或其他账号。
+    if (!isGuest && !options.adoptLegacyGlobal) {
+      return { state: emptyState(), storageKey, recoveredFromCorruption: false };
     }
 
     let legacyRaw: string | null = null;
-    for (const key of LEGACY_STORAGE_KEYS) {
-      legacyRaw = window.localStorage.getItem(key);
-      if (legacyRaw) break;
+    if (isGuest && storageKey === GUEST_TODO_STORAGE_KEY) {
+      // 当前 v4 键已经在上面读取；这里只处理 v1-v3。
+      for (const key of LEGACY_STORAGE_KEYS) {
+        legacyRaw = window.localStorage.getItem(key);
+        if (legacyRaw) break;
+      }
+    } else if (!isGuest && options.adoptLegacyGlobal) {
+      // 一次性迁移启动前的全局数据，避免老用户升级后看起来丢数据。
+      legacyRaw = window.localStorage.getItem(GUEST_TODO_STORAGE_KEY);
     }
     if (!legacyRaw) {
-      return { state: createSeed(), recoveredFromCorruption: false };
+      return {
+        state: isGuest ? createSeed() : emptyState(),
+        storageKey,
+        recoveredFromCorruption: false,
+      };
     }
     raw = legacyRaw;
 
-    // v1-v3 用户升级后，把已有数据标记为待同步，登录时自动上传
     const migrated = normalizeState(legacyRaw);
-    const keys = [
-      ...migrated.lists.map((list) => pendingKey('list', list.id)),
-      ...migrated.tasks.map((task) => pendingKey('task', task.id)),
-      ...migrated.tombstones.map((tombstone) =>
-        pendingKey(tombstone.entity, tombstone.id),
-      ),
-    ];
-    if (keys.length === 0) {
-      return { state: migrated, recoveredFromCorruption: false };
-    }
     return {
-      state: {
-        ...migrated,
-        pending: Object.fromEntries(keys.map((key) => [key, 1])),
-        changeSeq: 1,
-      },
+      state: markAllPending(migrated),
+      storageKey,
       recoveredFromCorruption: false,
     };
   } catch {
-    // 解析失败：先备份原始字节，再以初始数据启动，绝不让后续写入覆盖掉原文。
-    const backedUp = raw ? backupCorruptState(raw) : false;
-    return { state: createSeed(), recoveredFromCorruption: backedUp };
+    // 解析失败：先备份原始字节，再以安全的初始空间启动。
+    const backedUp = raw ? backupCorruptState(storageKey, raw) : false;
+    return {
+      state: isGuest ? createSeed() : emptyState(),
+      storageKey,
+      recoveredFromCorruption: backedUp,
+    };
   }
 }
 
@@ -792,20 +838,49 @@ export function nextListColor(listCount: number): string {
   return LIST_COLORS[listCount % LIST_COLORS.length];
 }
 
-export function useTodoStore() {
-  const [loaded] = useState<LoadedState>(loadState);
-  const [state, dispatch] = useReducer(todoReducer, loaded.state);
+export function useTodoStore(
+  accountEmail?: string | null,
+  adoptLegacyGlobal = false,
+) {
+  const identity = normalizeAccountEmail(accountEmail);
+  const expectedStorageKey = todoStorageKey(identity);
+  const [initialLoaded] = useState<LoadedState>(() =>
+    loadState(identity, { adoptLegacyGlobal }),
+  );
+  const [space, dispatch] = useReducer(
+    (current: LoadedState, action: TodoAction | { type: 'space/load'; loaded: LoadedState }) => {
+      if (action.type === 'space/load') return action.loaded;
+      return { ...current, state: todoReducer(current.state, action) };
+    },
+    initialLoaded,
+  );
+  const state = space.state;
   const [storageError, setStorageError] = useState(false);
-  const recoveredFromCorruption = loaded.recoveredFromCorruption;
+  const storageReady = space.storageKey === expectedStorageKey;
+  const recoveredFromCorruption = space.recoveredFromCorruption;
 
   useEffect(() => {
+    if (storageReady) return;
+    let next: LoadedState;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem(space.storageKey, JSON.stringify(state));
+      next = loadState(identity);
+    } catch {
+      setStorageError(true);
+      next = loadState(identity);
+    }
+    dispatch({ type: 'space/load', loaded: next });
+  }, [identity, space.storageKey, state, storageReady]);
+
+  useEffect(() => {
+    if (!storageReady) return;
+    try {
+      window.localStorage.setItem(space.storageKey, JSON.stringify(state));
       setStorageError(false);
     } catch {
       setStorageError(true);
     }
-  }, [state]);
+  }, [space.storageKey, state, storageReady]);
 
   const actions = useMemo(
     () => ({
@@ -904,5 +979,5 @@ export function useTodoStore() {
     [state.lists.length],
   );
 
-  return { state, storageError, recoveredFromCorruption, ...actions };
+  return { state, storageError, recoveredFromCorruption, storageReady, ...actions };
 }

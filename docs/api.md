@@ -48,8 +48,9 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 | --- | --- | --- |
 | 400 | `INVALID_JSON` | 请求体不是合法 JSON |
 | 400 | `INVALID_EMAIL` | 邮箱格式非法 |
-| 400 | `WEAK_PASSWORD` | 密码不足 8 位 |
-| 400 | `INVALID_PASSWORD` | 当前密码不正确 |
+| 400 | `WEAK_PASSWORD` | 密码不足 8 个字符 |
+| 400 | `PASSWORD_TOO_LONG` | 新密码超过 72 字节（bcrypt 上限，中文约 24 个字符） |
+| 400 | `INVALID_PASSWORD` | 当前密码不正确；当前密码超过 72 字节也按此处理 |
 | 400 | `INVALID_CURSOR` | 同步 cursor 为负 |
 | 403 | `EMAIL_NOT_VERIFIED` | 实例要求邮箱验证，但账号尚未验证（仅影响同步等业务接口） |
 | 403 | `ALREADY_VERIFIED` | 邮箱已验证，无需重发 |
@@ -132,7 +133,7 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 }
 ```
 
-错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD`，409 `ALREADY_INITIALIZED`。
+错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD` / `PASSWORD_TOO_LONG`，409 `ALREADY_INITIALIZED`。
 
 也可以通过环境变量 `TODO_ADMIN_EMAIL`、`TODO_ADMIN_PASSWORD`（可选 `TODO_SITE_NAME`）在启动时自动创建，适合容器化部署。
 
@@ -149,7 +150,7 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 成功 `200`：`{ token, email, role, user }`，新账号角色固定为 `user`。
 注册成功后会通过 `EmailSender` 发送验证邮件；默认实现只把链接写入服务端日志（`http://<PUBLIC_BASE_URL>/verify?token=...`）。
 
-错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD`，403 `REGISTRATION_CLOSED`，409 `EMAIL_TAKEN`，409 `SETUP_REQUIRED`（实例尚未初始化）。
+错误：400 `INVALID_EMAIL` / `WEAK_PASSWORD` / `PASSWORD_TOO_LONG`，403 `REGISTRATION_CLOSED`，409 `EMAIL_TAKEN`，409 `SETUP_REQUIRED`（实例尚未初始化）。
 
 ### POST /api/auth/login
 
@@ -206,7 +207,7 @@ Token 由注册、登录或初始化返回，服务端只保存其 SHA-256。会
 
 成功 `200`：`{ "revokedSessions": 2 }`。
 
-错误：400 `INVALID_PASSWORD` / `WEAK_PASSWORD`。
+错误：400 `INVALID_PASSWORD` / `WEAK_PASSWORD` / `PASSWORD_TOO_LONG`。
 
 ### POST /api/auth/forgot
 

@@ -127,6 +127,15 @@ button {
   overflow: hidden;
 }
 
+.app-loading {
+  display: grid;
+  min-height: 100vh;
+  min-height: 100dvh;
+  place-items: center;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
 /* ---------- Sidebar ---------- */
 
 .sidebar {

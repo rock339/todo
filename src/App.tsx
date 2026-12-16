@@ -24,6 +24,7 @@ import type { Selection, SmartListId } from './smart';
 import type { Recurrence } from './recurrence';
 import type { BackupData } from './backup';
 import { useSync } from './useSync';
+import { loadSyncSession, type SyncSession } from './sync';
 
 function useTodayKey(): string {
   const [today, setToday] = useState(todayKey);
@@ -175,10 +176,15 @@ function splitTasks(input: TodoTask[]) {
 }
 
 export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) {
+  const [initialSession] = useState<SyncSession | null>(() => loadSyncSession());
+  const [accountEmail, setAccountEmail] = useState<string | null>(
+    () => initialSession?.email ?? null,
+  );
   const {
     state,
     storageError,
     recoveredFromCorruption,
+    storageReady,
     addList,
     renameList,
     deleteList,
@@ -194,7 +200,7 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     clearMyDayBefore,
     applySyncSuccess,
     replaceAll,
-  } = useTodoStore();
+  } = useTodoStore(accountEmail, !!initialSession?.email);
   const { lists, tasks } = state;
   const today = useTodayKey();
   const now = useNow();
@@ -218,7 +224,34 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     );
   const [reminderAlert, setReminderAlert] = useState<ReminderAlert | null>(null);
 
-  const sync = useSync(state, { applySyncSuccess });
+  const sync = useSync(
+    state,
+    { applySyncSuccess },
+    storageReady,
+    accountEmail,
+  );
+
+  useEffect(() => {
+    const nextEmail = sync.session?.email ?? null;
+    setAccountEmail((current) => {
+      const normalizedCurrent = current?.trim().toLowerCase() ?? null;
+      const normalizedNext = nextEmail?.trim().toLowerCase() || null;
+      return normalizedCurrent === normalizedNext ? current : nextEmail;
+    });
+  }, [sync.session?.email]);
+
+  const previousAccountEmailRef = useRef(accountEmail);
+  useEffect(() => {
+    if (previousAccountEmailRef.current === accountEmail) return;
+    previousAccountEmailRef.current = accountEmail;
+    setDeletedTask(null);
+    setDetailTaskId(null);
+    setReminderAlert(null);
+    setPendingDelete(null);
+    setSidebarOpen(false);
+    setSelection({ kind: 'smart', id: 'myday' });
+    setCreatingList(true);
+  }, [accountEmail]);
 
   useEffect(() => {
     if (selection.kind === 'list' && !lists.some((list) => list.id === selection.id)) {
@@ -231,8 +264,8 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
   }, [lists, selection]);
 
   useEffect(() => {
-    clearMyDayBefore(today);
-  }, [today, clearMyDayBefore]);
+    if (storageReady) clearMyDayBefore(today);
+  }, [today, clearMyDayBefore, storageReady]);
 
   useEffect(() => {
     if (detailTaskId && !tasks.some((task) => task.id === detailTaskId)) {
@@ -340,7 +373,7 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     }
   };
 
-  useReminderScheduler(tasks, handleReminderDue);
+  useReminderScheduler(storageReady ? tasks : [], handleReminderDue);
 
   const view: ViewData = (() => {
     if (selection.kind === 'list') {
@@ -497,6 +530,14 @@ export default function App({ siteName = 'To Do' }: { siteName?: string } = {}) 
     setDeletedTask(null);
     setPendingDelete(null);
   };
+
+  if (!storageReady) {
+    return (
+      <main className="app-loading" aria-live="polite">
+        正在切换账号数据…
+      </main>
+    );
+  }
 
   return (
     <div className={`app${sidebarOpen ? ' sidebar-open' : ''}`}>
